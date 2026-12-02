@@ -12,29 +12,25 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+app.get('/', (req, res) => {
+  res.status(200).json({ status: 'ok', message: 'API PreçoBom online!' });
+});
+
 app.get('/api/ping', (req, res) => {
   res.status(200).json({ status: 'ok', message: 'Servidor PreçoBom acordado!' });
 });
 
-// Routes do sistema
 app.use('/api/users', userRoutes);
 app.use('/api', costumerRoutes);
 app.use('/api', deliveryRoutes);
 app.use('/api', adminRoutes);
 app.use('/api', marketRoutes);
 
-const PORT = process.env.PORT || 3333;
+const PORT = Number(process.env.PORT) || 3333;
 
-async function start() {
-  try {
-    await ensureDefaultMarket();
-  } catch (error) {
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`🚀 O servidor está rodando na porta: ${PORT}!`);
+  ensureDefaultMarket().catch((error) => {
     console.error('Erro ao preparar o mercado padrão:', error);
-  }
-
-  app.listen(PORT, () => {
-    console.log(`🚀 O servidor está rodando na porta:  ${PORT}!`);
   });
-}
-
-start();
+});
