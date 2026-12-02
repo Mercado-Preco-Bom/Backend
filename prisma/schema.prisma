@@ -16,6 +16,21 @@ enum Role {
   DRIVER
 }
 
+model Market {
+  id           String   @id @default(uuid())
+  name         String
+  address      String?
+  latitude     Float
+  longitude    Float
+  radiusMeters Int      @default(50)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  users      User[]
+  customers  Customer[]
+  deliveries Delivery[]
+}
+
 model User {
   id        String   @id @default(uuid())
   name      String
@@ -23,32 +38,35 @@ model User {
   password  String
   role      Role
   createdAt DateTime @default(now())
-  
-  lastLatitude  Float?
-  lastLongitude Float?
+
+  marketId String?
+  market   Market? @relation(fields: [marketId], references: [id])
+
+  lastLatitude   Float?
+  lastLongitude  Float?
   lastLocationAt DateTime?
 
-  // Estado da cerca virtual do mercado (calculado no servidor).
-  // null = ainda não sabemos; true = dentro do raio; false = fora do raio.
   atBase      Boolean?
   atBaseSince DateTime?
+  atMarketId  String?
 
-  deliveries Delivery[] @relation("DriverDeliveries")
+  deliveries       Delivery[]        @relation("DriverDeliveries")
+  deliveryAttempts DeliveryAttempt[] @relation("DriverAttempts")
 
   baseReturns DriverBaseReturn[]
   trips       DriverTrip[]
+
+  @@index([marketId])
 }
 
-// Uma "saída" do motorista: começa quando ele sai do raio do mercado e
-// termina quando ele volta para dentro do raio.
 model DriverTrip {
   id         String    @id @default(uuid())
   driverId   String
   driver     User      @relation(fields: [driverId], references: [id], onDelete: Cascade)
   leftAt     DateTime
   returnedAt DateTime?
-  // true quando a saída foi deduzida (sem GPS), ex.: pelo horário de início da entrega
   estimated  Boolean   @default(false)
+  marketId   String?
 
   deliveries Delivery[]
 
@@ -72,17 +90,20 @@ model Customer {
   reference    String?
   createdAt    DateTime @default(now())
 
-  // Sítio / zona rural: endereço formal não é obrigatório
   isRural Boolean @default(false)
 
-  // Localização marcada pelo motorista no local (ponto exato do cliente)
   latitude          Float?
   longitude         Float?
   locationUpdatedAt DateTime?
 
   coordinates Unsupported("geometry(Point, 4326)")?
 
+  marketId String?
+  market   Market? @relation(fields: [marketId], references: [id])
+
   deliveries Delivery[]
+
+  @@index([marketId])
 }
 
 model Delivery {
@@ -94,7 +115,7 @@ model Delivery {
   amount        Float?
   status        String  @default("PENDING")
 
-  description   String?
+  description String?
 
   createdAt DateTime @default(now())
 
@@ -113,17 +134,41 @@ model Delivery {
   canceledAt   DateTime?
   cancelReason String?
 
-  // Saída (viagem) do motorista à qual esta entrega pertence
   tripId String?
   trip   DriverTrip? @relation(fields: [tripId], references: [id], onDelete: SetNull)
+
+  marketId String?
+  market   Market? @relation(fields: [marketId], references: [id])
 
   customerId String
   customer   Customer @relation(fields: [customerId], references: [id])
 
   driverId String?
-  driver   User?    @relation("DriverDeliveries", fields: [driverId], references: [id])
+  driver   User?   @relation("DriverDeliveries", fields: [driverId], references: [id])
 
   trackPoints DeliveryTrackPoint[]
+  attempts    DeliveryAttempt[]
+
+  @@index([marketId, createdAt])
+}
+
+model DeliveryAttempt {
+  id         String   @id @default(uuid())
+  deliveryId String
+  delivery   Delivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+
+  driverId String?
+  driver   User?   @relation("DriverAttempts", fields: [driverId], references: [id], onDelete: SetNull)
+
+  action    String
+  reason    String
+  photoUrl  String?
+  latitude  Float?
+  longitude Float?
+
+  createdAt DateTime @default(now())
+
+  @@index([deliveryId, createdAt])
 }
 
 model DeliveryTrackPoint {

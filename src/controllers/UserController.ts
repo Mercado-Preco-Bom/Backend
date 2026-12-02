@@ -4,10 +4,36 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { parseCoords, parseEventDate, toNumber } from '../utils/location';
 import { processDriverPosition } from '../utils/baseTrips';
+import { getAuth, JWT_SECRET } from '../middlewares/auth';
 
 const prisma = new PrismaClient();
-// Chave secreta para gerar o token JWT (em produção, coloque isso no .env)
-const JWT_SECRET = process.env.JWT_SECRET || 'precobom_super_secret_key_2026';
+
+const userSelect = {
+  id: true,
+  name: true,
+  email: true,
+  role: true,
+  createdAt: true,
+  marketId: true,
+  market: { select: { id: true, name: true, active: true } },
+};
+
+// CAIXA precisa de um mercado ativo; os outros cargos não têm mercado.
+async function resolveMarketForRole(
+  role: Role,
+  marketId: unknown,
+): Promise<{ marketId: string | null } | { error: string }> {
+  if (role !== Role.CASHIER) return { marketId: null };
+  const id = typeof marketId === 'string' ? marketId.trim() : '';
+  if (!id) return { error: 'Escolha o mercado do caixa.' };
+  const market = await prisma.market.findUnique({
+    where: { id },
+    select: { id: true, active: true },
+  });
+  if (!market) return { error: 'Mercado não encontrado.' };
+  if (!market.active) return { error: 'Este mercado está desativado.' };
+  return { marketId: market.id };
+}
 
 // Traduz o cargo vindo do frontend (em português) para o Enum do banco (em inglês)
 const getPrismaRole = (roleString?: string): Role => {
@@ -21,10 +47,18 @@ export class UserController {
     try {
       const { name, email, password, role } = req.body;
 
+      if (!name || !email || !password) {
+        return res.status(400).json({ error: 'Nome, e-mail e senha são obrigatórios.' });
+      }
+
       const userExists = await prisma.user.findUnique({ where: { email } });
       if (userExists) {
         return res.status(400).json({ error: 'Este e-mail já está em uso.' });
       }
+
+      const prismaRole = getPrismaRole(role); // Aplica a tradução para o Enum do Prisma
+      const market = await resolveMarketForRole(prismaRole, req.body.marketId);
+      if ('error' in market) return res.status(400).json({ error: market.error });
 
       const hashedPassword = await bcrypt.hash(password, 10);
 
@@ -33,11 +67,11 @@ export class UserController {
           name,
           email,
           password: hashedPassword,
-          role: getPrismaRole(role), // Aplica a tradução para o Enum do Prisma
+          role: prismaRole,
+          marketId: market.marketId,
         },
       });
 
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { password: _, ...userWithoutPassword } = newUser;
       return res.status(201).json(userWithoutPassword);
     } catch (error) {
@@ -48,8 +82,18 @@ export class UserController {
 
   async list(req: Request, res: Response) {
     try {
+      const auth = getAuth(res);
+      const where: { role?: Role; OR?: Array<{ marketId: string | null }> } = {};
+      if (auth.role === 'CASHIER') {
+        where.role = Role.DRIVER;
+      } else {
+        const marketId = typeof req.query.marketId === 'string' ? req.query.marketId : '';
+        if (marketId && marketId !== 'ALL') where.OR = [{ marketId }, { marketId: null }];
+      }
       const users = await prisma.user.findMany({
-        select: { id: true, name: true, email: true, role: true, createdAt: true },
+        where,
+        select: userSelect,
+        orderBy: { createdAt: 'asc' },
       });
       return res.json(users);
     } catch (error) {
@@ -61,10 +105,11 @@ export class UserController {
   async getById(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const user = await prisma.user.findUnique({
-        where: { id },
-        select: { id: true, name: true, email: true, role: true, createdAt: true },
-      });
+      const auth = getAuth(res);
+      if (auth.role !== 'ADMIN' && auth.id !== id) {
+        return res.status(403).json({ error: 'Você não tem permissão para esta ação.' });
+      }
+      const user = await prisma.user.findUnique({ where: { id }, select: userSelect });
 
       if (!user) return res.status(404).json({ error: 'Usuario não encontrado.' });
       return res.json(user);
@@ -79,13 +124,32 @@ export class UserController {
       const { id } = req.params;
       const { name, email, password, role } = req.body;
 
-      const dataToUpdate: { name?: string; email?: string; role?: Role; password?: string } = {
+      const dataToUpdate: {
+        name?: string;
+        email?: string;
+        role?: Role;
+        password?: string;
+        marketId?: string | null;
+      } = {
         name,
         email,
       };
 
-      if (role) {
-        dataToUpdate.role = getPrismaRole(role);
+      const current = await prisma.user.findUnique({
+        where: { id },
+        select: { role: true, marketId: true },
+      });
+      if (!current) return res.status(404).json({ error: 'Usuario não encontrado.' });
+
+      const finalRole = role ? getPrismaRole(role) : current.role;
+      if (role) dataToUpdate.role = finalRole;
+
+      if (finalRole !== Role.CASHIER) {
+        if (current.marketId !== null) dataToUpdate.marketId = null;
+      } else if (req.body.marketId !== undefined || current.role !== Role.CASHIER) {
+        const market = await resolveMarketForRole(finalRole, req.body.marketId ?? current.marketId);
+        if ('error' in market) return res.status(400).json({ error: market.error });
+        dataToUpdate.marketId = market.marketId;
       }
 
       if (password) {
@@ -97,7 +161,6 @@ export class UserController {
         data: dataToUpdate,
       });
 
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { password: _, ...userWithoutPassword } = updatedUser;
       return res.json(userWithoutPassword);
     } catch (error) {
@@ -109,6 +172,9 @@ export class UserController {
   async delete(req: Request, res: Response) {
     try {
       const { id } = req.params;
+      if (getAuth(res)?.id === id) {
+        return res.status(400).json({ error: 'Você não pode excluir o seu próprio usuário.' });
+      }
       await prisma.user.delete({ where: { id } });
 
       return res.status(204).send();
@@ -138,7 +204,6 @@ export class UserController {
         },
       });
 
-      // Cerca virtual: o servidor decide se o motorista saiu/voltou ao mercado
       await processDriverPosition(id, coords, lastLocationAt, toNumber(req.body.accuracy));
 
       return res.status(204).send();
@@ -148,8 +213,6 @@ export class UserController {
     }
   }
 
-  // Mantida por compatibilidade com versões antigas do app: a cerca virtual agora é calculada
-  // no servidor a cada /location. Aqui só fechamos a saída em aberto, se houver.
   async arrivedAtBase(req: Request, res: Response) {
     try {
       const { id } = req.params;
@@ -204,6 +267,7 @@ export class UserController {
             mode: 'insensitive',
           },
         },
+        include: { market: { select: { id: true, name: true, active: true } } },
       });
 
       if (!user) {
@@ -215,9 +279,25 @@ export class UserController {
         return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
       }
 
-      const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
+      if (user.role === Role.CASHIER) {
+        if (!user.marketId) {
+          return res.status(403).json({
+            error: 'Este caixa não está vinculado a nenhum mercado. Fale com o administrador.',
+          });
+        }
+        if (user.market && !user.market.active) {
+          return res.status(403).json({ error: 'O mercado deste caixa está desativado.' });
+        }
+      }
 
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const token = jwt.sign(
+        { id: user.id, role: user.role, marketId: user.marketId },
+        JWT_SECRET,
+        {
+          expiresIn: '7d',
+        },
+      );
+
       const { password: _, ...userWithoutPassword } = user;
 
       return res.json({

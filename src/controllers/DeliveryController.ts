@@ -1,12 +1,16 @@
 import { Request, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
-import { parseCoords, parseEventDate, secondsBetween, toNumber } from '../utils/location';
+import { Coords, parseCoords, parseEventDate, secondsBetween, toNumber } from '../utils/location';
 import { buildPaymentData } from '../utils/paymentFields';
 import { currentTripIdFor, processDriverPosition } from '../utils/baseTrips';
+import { canAccessMarket, getAuth, marketFilter } from '../middlewares/auth';
 
 const prisma = new PrismaClient();
 
 const ASSIGN_LOCATION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+const MIN_POSTPONE_REASON_LENGTH = 5;
+
+const marketSelect = { select: { id: true, name: true } };
 
 const driverSelect = {
   id: true,
@@ -17,6 +21,36 @@ const driverSelect = {
   lastLongitude: true,
   lastLocationAt: true,
 };
+
+const deliveryInclude = {
+  customer: true,
+  market: marketSelect,
+  driver: { select: driverSelect },
+  attempts: {
+    orderBy: { createdAt: 'desc' as const },
+    include: {
+      driver: { select: { id: true, name: true } },
+    },
+  },
+};
+
+async function updateDriverLastLocationIfNewer(driverId: string, coords: Coords, at: Date) {
+  const current = await prisma.user.findUnique({
+    where: { id: driverId },
+    select: { lastLocationAt: true },
+  });
+
+  if (!current?.lastLocationAt || at.getTime() >= current.lastLocationAt.getTime()) {
+    await prisma.user.update({
+      where: { id: driverId },
+      data: {
+        lastLatitude: coords.latitude,
+        lastLongitude: coords.longitude,
+        lastLocationAt: at,
+      },
+    });
+  }
+}
 
 async function buildAssignmentData(driverId: string) {
   const driver = await prisma.user.findUnique({
@@ -47,12 +81,22 @@ export class DeliveryController {
       const { boxCount, paymentMethod, changeFor, customerId, driverId, description } = req.body;
       const payment = buildPaymentData(req.body);
 
+      const customer = customerId
+        ? await prisma.customer.findUnique({
+            where: { id: customerId },
+            select: { id: true, marketId: true },
+          })
+        : null;
+      if (!customer || !canAccessMarket(res, customer.marketId)) {
+        return res.status(400).json({ error: 'Cliente não encontrado neste mercado.' });
+      }
+
       const assignment = driverId ? await buildAssignmentData(driverId) : {};
-      // se o motorista já está na rua, a entrega nova recebe a saída dele
       const tripId = await currentTripIdFor(driverId);
 
       const newDelivery = await prisma.delivery.create({
         data: {
+          marketId: customer.marketId,
           boxCount,
           paymentMethod,
           changeFor,
@@ -75,11 +119,12 @@ export class DeliveryController {
 
   async list(req: Request, res: Response) {
     try {
+      const auth = getAuth(res);
+      const where = auth.role === 'DRIVER' ? { driverId: auth.id } : marketFilter(req, res);
+
       const deliveries = await prisma.delivery.findMany({
-        include: {
-          customer: true,
-          driver: { select: driverSelect },
-        },
+        where,
+        include: deliveryInclude,
       });
       return res.json(deliveries);
     } catch (error) {
@@ -130,31 +175,27 @@ export class DeliveryController {
             assignedLongitude: coords?.longitude ?? null,
           };
 
-      const tripId = delivery.tripId ?? (await currentTripIdFor(effectiveDriverId));
+      const tripId =
+        delivery.status === 'POSTPONED'
+          ? await currentTripIdFor(effectiveDriverId)
+          : (delivery.tripId ?? (await currentTripIdFor(effectiveDriverId)));
 
       const updated = await prisma.delivery.update({
         where: { id },
         data: {
           status: 'IN_TRANSIT',
           driverId: effectiveDriverId,
-          ...(tripId ? { tripId } : {}),
+          tripId: tripId ?? null,
           startedAt,
           startLatitude: coords?.latitude ?? null,
           startLongitude: coords?.longitude ?? null,
           ...assignmentFallback,
         },
-        include: { customer: true, driver: { select: driverSelect } },
+        include: deliveryInclude,
       });
 
       if (coords && effectiveDriverId) {
-        await prisma.user.update({
-          where: { id: effectiveDriverId },
-          data: {
-            lastLatitude: coords.latitude,
-            lastLongitude: coords.longitude,
-            lastLocationAt: startedAt,
-          },
-        });
+        await updateDriverLastLocationIfNewer(effectiveDriverId, coords, startedAt);
         await processDriverPosition(effectiveDriverId, coords, startedAt);
       }
 
@@ -214,18 +255,11 @@ export class DeliveryController {
           endLatitude: coords?.latitude ?? null,
           endLongitude: coords?.longitude ?? null,
         },
-        include: { customer: true, driver: { select: driverSelect } },
+        include: deliveryInclude,
       });
 
       if (coords && delivery.driverId) {
-        await prisma.user.update({
-          where: { id: delivery.driverId },
-          data: {
-            lastLatitude: coords.latitude,
-            lastLongitude: coords.longitude,
-            lastLocationAt: finishedAt,
-          },
-        });
+        await updateDriverLastLocationIfNewer(delivery.driverId, coords, finishedAt);
         await processDriverPosition(delivery.driverId, coords, finishedAt);
       }
 
@@ -238,6 +272,82 @@ export class DeliveryController {
     } catch (error) {
       console.error(error);
       return res.status(500).json({ error: 'Erro interno ao finalizar a entrega.' });
+    }
+  }
+
+  async postpone(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const driverId =
+        typeof req.body?.driverId === 'string' && req.body.driverId.trim() !== ''
+          ? req.body.driverId.trim()
+          : null;
+      const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+
+      if (rawReason.length < MIN_POSTPONE_REASON_LENGTH) {
+        return res.status(400).json({
+          error: `Informe o motivo do adiamento (mínimo de ${MIN_POSTPONE_REASON_LENGTH} caracteres).`,
+        });
+      }
+
+      const delivery = await prisma.delivery.findUnique({ where: { id } });
+      if (!delivery) {
+        return res.status(404).json({ error: 'Entrega não encontrada.' });
+      }
+
+      if (delivery.driverId && driverId && delivery.driverId !== driverId) {
+        return res.status(403).json({ error: 'Esta entrega pertence a outro motorista.' });
+      }
+
+      if (delivery.status === 'DELIVERED') {
+        return res.status(409).json({ error: 'Esta entrega já foi finalizada.' });
+      }
+
+      if (delivery.status === 'CANCELED') {
+        return res.status(409).json({ error: 'Esta entrega foi cancelada.' });
+      }
+
+      const coords = parseCoords(req.body.latitude, req.body.longitude);
+      const occurredAt = parseEventDate(req.body.occurredAt);
+      const reason = rawReason.slice(0, 300);
+      const effectiveDriverId = delivery.driverId ?? driverId ?? null;
+
+      await prisma.deliveryAttempt.create({
+        data: {
+          deliveryId: id,
+          driverId: effectiveDriverId,
+          action: 'POSTPONED',
+          reason,
+          photoUrl: null,
+          latitude: coords?.latitude ?? null,
+          longitude: coords?.longitude ?? null,
+          createdAt: occurredAt,
+        },
+      });
+
+      const updated = await prisma.delivery.update({
+        where: { id },
+        data: {
+          status: 'POSTPONED',
+          startedAt: null,
+          startLatitude: null,
+          startLongitude: null,
+        },
+        include: deliveryInclude,
+      });
+
+      if (coords && effectiveDriverId) {
+        await updateDriverLastLocationIfNewer(effectiveDriverId, coords, occurredAt);
+        await processDriverPosition(effectiveDriverId, coords, occurredAt);
+      }
+
+      return res.json({
+        message: 'Entrega adiada com sucesso.',
+        delivery: updated,
+      });
+    } catch (error) {
+      console.error(error);
+      return res.status(500).json({ error: 'Erro interno ao adiar a entrega.' });
     }
   }
 
@@ -262,7 +372,6 @@ export class DeliveryController {
         return res.json({ saved: 0 });
       }
 
-      // a entrega foi passada para outro motorista: ignora o GPS do antigo
       if (reportedDriverId && delivery.driverId && reportedDriverId !== delivery.driverId) {
         return res.json({ saved: 0, reassigned: true });
       }
@@ -302,14 +411,11 @@ export class DeliveryController {
 
       if (delivery.driverId) {
         const last = valid[valid.length - 1];
-        await prisma.user.update({
-          where: { id: delivery.driverId },
-          data: {
-            lastLatitude: last.latitude,
-            lastLongitude: last.longitude,
-            lastLocationAt: last.recordedAt,
-          },
-        });
+        await updateDriverLastLocationIfNewer(
+          delivery.driverId,
+          { latitude: last.latitude, longitude: last.longitude },
+          last.recordedAt,
+        );
         await processDriverPosition(
           delivery.driverId,
           { latitude: last.latitude, longitude: last.longitude },
@@ -331,8 +437,7 @@ export class DeliveryController {
       const delivery = await prisma.delivery.findUnique({
         where: { id },
         include: {
-          customer: true,
-          driver: { select: driverSelect },
+          ...deliveryInclude,
           trackPoints: { orderBy: { recordedAt: 'asc' } },
         },
       });
@@ -349,18 +454,19 @@ export class DeliveryController {
         id: delivery.id,
         status: delivery.status,
         customer: delivery.customer,
+        market: delivery.market,
         driver: delivery.driver,
         assigned: point(delivery.assignedAt, delivery.assignedLatitude, delivery.assignedLongitude),
         started: point(delivery.startedAt, delivery.startLatitude, delivery.startLongitude),
         finished: point(delivery.finishedAt, delivery.endLatitude, delivery.endLongitude),
         canceledAt: delivery.canceledAt,
         cancelReason: delivery.cancelReason,
+        attempts: delivery.attempts,
         waitingSeconds:
           delivery.assignedAt && delivery.startedAt
             ? secondsBetween(delivery.assignedAt, delivery.startedAt)
             : null,
         ...durationInfo(delivery.startedAt, delivery.finishedAt),
-        // pontos anteriores ao início atual pertencem a um motorista/tentativa anterior
         path: delivery.trackPoints
           .filter(
             (p) => !!delivery.startedAt && p.recordedAt.getTime() >= delivery.startedAt.getTime(),
@@ -385,10 +491,13 @@ export class DeliveryController {
       const { id } = req.params;
       const delivery = await prisma.delivery.findUnique({
         where: { id },
-        include: { customer: true, driver: { select: driverSelect } },
+        include: deliveryInclude,
       });
 
       if (!delivery) return res.status(404).json({ error: 'Delivery não encontrada.' });
+      if (getAuth(res).role === 'CASHIER' && !canAccessMarket(res, delivery.marketId)) {
+        return res.status(404).json({ error: 'Delivery não encontrada.' });
+      }
       return res.json({
         ...delivery,
         ...durationInfo(delivery.startedAt, delivery.finishedAt),
@@ -402,6 +511,13 @@ export class DeliveryController {
   async delete(req: Request, res: Response) {
     try {
       const { id } = req.params;
+      const existing = await prisma.delivery.findUnique({
+        where: { id },
+        select: { marketId: true },
+      });
+      if (!existing || !canAccessMarket(res, existing.marketId)) {
+        return res.status(404).json({ error: 'Entrega não encontrada.' });
+      }
       await prisma.delivery.delete({ where: { id } });
 
       return res.status(204).send();
@@ -420,7 +536,9 @@ export class DeliveryController {
           : null;
 
       const delivery = await prisma.delivery.findUnique({ where: { id } });
-      if (!delivery) return res.status(404).json({ error: 'Entrega não encontrada.' });
+      if (!delivery || !canAccessMarket(res, delivery.marketId)) {
+        return res.status(404).json({ error: 'Entrega não encontrada.' });
+      }
 
       if (delivery.status === 'DELIVERED') {
         return res
@@ -434,7 +552,7 @@ export class DeliveryController {
       const canceled = await prisma.delivery.update({
         where: { id },
         data: { status: 'CANCELED', canceledAt: new Date(), cancelReason: reason },
-        include: { customer: true, driver: { select: driverSelect } },
+        include: deliveryInclude,
       });
       return res.json(canceled);
     } catch (error) {
@@ -450,7 +568,7 @@ export class DeliveryController {
       const payment = buildPaymentData(req.body);
 
       const existing = await prisma.delivery.findUnique({ where: { id } });
-      if (!existing) {
+      if (!existing || !canAccessMarket(res, existing.marketId)) {
         return res.status(404).json({ error: 'Entrega não encontrada.' });
       }
       if (existing.status === 'CANCELED') {
@@ -462,12 +580,14 @@ export class DeliveryController {
       if (customerId !== undefined) {
         const customer = await prisma.customer.findUnique({
           where: { id: customerId },
-          select: { id: true },
+          select: { id: true, marketId: true },
         });
         if (!customer) return res.status(400).json({ error: 'Cliente não encontrado.' });
+        if (customer.marketId !== existing.marketId) {
+          return res.status(400).json({ error: 'Este cliente pertence a outro mercado.' });
+        }
       }
 
-      // ---- troca / remoção de motorista ----
       const driverChange: Record<string, unknown> = {};
       if ('driverId' in req.body) {
         const newDriverId: string | null =
@@ -494,7 +614,6 @@ export class DeliveryController {
 
         if (changed) {
           driverChange.driverId = newDriverId;
-          // volta a "aguardando saída" para o novo motorista (o início do antigo não vale mais)
           driverChange.startedAt = null;
           driverChange.startLatitude = null;
           driverChange.startLongitude = null;
@@ -527,7 +646,7 @@ export class DeliveryController {
           ...payment,
           ...driverChange,
         },
-        include: { customer: true, driver: { select: driverSelect } },
+        include: deliveryInclude,
       });
 
       return res.json(updatedDelivery);

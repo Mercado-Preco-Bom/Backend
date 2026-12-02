@@ -1,7 +1,10 @@
 import { Request, Response } from 'express';
 import { PrismaClient } from '@prisma/client';
+import { marketFilter } from '../middlewares/auth';
 
 const prisma = new PrismaClient();
+
+const marketSelect = { select: { id: true, name: true } };
 
 const SIGNAL_LOST_THRESHOLD_MS = 2 * 60 * 1000;
 const DISCONNECTED_THRESHOLD_MS = 8 * 60 * 60 * 1000;
@@ -12,7 +15,7 @@ export class AdminController {
       const startOfDay = new Date();
       startOfDay.setHours(0, 0, 0, 0);
 
-      const deliveries = await prisma.delivery.findMany({
+      const allDeliveries = await prisma.delivery.findMany({
         where: {
           OR: [
             { createdAt: { gte: startOfDay } },
@@ -21,10 +24,19 @@ export class AdminController {
         },
         include: {
           customer: true,
+          market: marketSelect,
           driver: { select: { id: true, name: true, email: true, role: true } },
         },
         orderBy: { createdAt: 'desc' },
       });
+
+      const { marketId: selectedMarketId } = marketFilter(req, res);
+      const deliveries = selectedMarketId
+        ? allDeliveries.filter((d) => d.marketId === selectedMarketId)
+        : allDeliveries;
+
+      const marketRows = await prisma.market.findMany({ select: { id: true, name: true } });
+      const marketNameById = new Map(marketRows.map((m) => [m.id, m.name]));
 
       const drivers = await prisma.user.findMany({
         where: { role: 'DRIVER' },
@@ -37,22 +49,30 @@ export class AdminController {
         },
       });
 
-      // Saídas do motorista (do raio do mercado até a volta). Inclui as de hoje, as em aberto
-      // e as que ainda têm entregas na lista.
-      const tripIds = [...new Set(deliveries.map((d) => d.tripId).filter((t): t is string => !!t))];
+      const tripIds = [
+        ...new Set(allDeliveries.map((d) => d.tripId).filter((t): t is string => !!t)),
+      ];
       const trips = await prisma.driverTrip.findMany({
         where: {
           OR: [{ leftAt: { gte: startOfDay } }, { returnedAt: null }, { id: { in: tripIds } }],
         },
         orderBy: { leftAt: 'asc' },
-        select: { id: true, driverId: true, leftAt: true, returnedAt: true, estimated: true },
+        select: {
+          id: true,
+          driverId: true,
+          leftAt: true,
+          returnedAt: true,
+          estimated: true,
+          marketId: true,
+        },
       });
 
       const driversBase = await prisma.user.findMany({
         where: { role: 'DRIVER' },
-        select: { id: true, atBase: true },
+        select: { id: true, atBase: true, atMarketId: true },
       });
       const atBaseById = new Map(driversBase.map((d) => [d.id, d.atBase]));
+      const atMarketById = new Map(driversBase.map((d) => [d.id, d.atMarketId]));
 
       const active = deliveries.filter((d) => d.status !== 'CANCELED');
       const canceled = deliveries.length - active.length;
@@ -93,10 +113,10 @@ export class AdminController {
           avgRouteTime: avgMinutes(routeDurations),
         },
         drivers: drivers.map((driver) => {
-          const inTransit = deliveries.find(
+          const inTransit = allDeliveries.find(
             (d) => d.driverId === driver.id && d.status === 'IN_TRANSIT' && d.startedAt !== null,
           );
-          const queuedCount = deliveries.filter(
+          const queuedCount = allDeliveries.filter(
             (d) => d.driverId === driver.id && d.status === 'IN_TRANSIT' && d.startedAt === null,
           ).length;
           const openTrip =
@@ -125,6 +145,13 @@ export class AdminController {
             status,
             queuedCount,
             openTripLeftAt: openTrip?.leftAt ?? null,
+            currentMarket:
+              status === 'NO_MERCADO' && atMarketById.get(driver.id)
+                ? {
+                    id: atMarketById.get(driver.id) as string,
+                    name: marketNameById.get(atMarketById.get(driver.id) as string) ?? null,
+                  }
+                : null,
             connectionStatus,
             currentDelivery: inTransit || null,
             lastLocation:
@@ -178,9 +205,11 @@ export class AdminController {
             lte: end,
           },
           ...statusWhere,
+          ...marketFilter(req, res),
         },
         include: {
           customer: true,
+          market: marketSelect,
           driver: { select: { id: true, name: true, email: true, role: true } },
         },
         orderBy: { createdAt: 'desc' },

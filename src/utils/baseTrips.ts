@@ -1,15 +1,9 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import { Coords } from './location';
+import { getGeoMarkets } from './markets';
 
 const prisma = new PrismaClient();
-
-export const BASE_COORDS: Coords = {
-  latitude: Number(process.env.BASE_LATITUDE ?? -24.49654209765161),
-  longitude: Number(process.env.BASE_LONGITUDE ?? -47.84237988293177),
-};
-
-const ENTER_RADIUS_M = Number(process.env.BASE_RADIUS_METERS ?? 50);
-const EXIT_RADIUS_M = ENTER_RADIUS_M + 20;
+const EXIT_MARGIN_M = 20;
 const MAX_ACCURACY_M = 100;
 const NOISE_TRIP_SECONDS = 90;
 
@@ -56,9 +50,21 @@ export async function processDriverPosition(
 ) {
   if (accuracy != null && accuracy > MAX_ACCURACY_M) return;
 
-  const distance = distanceMeters(coords, BASE_COORDS);
-  const inside = distance <= ENTER_RADIUS_M;
-  const outside = distance > EXIT_RADIUS_M;
+  const markets = await getGeoMarkets();
+  let insideMarketId: string | null = null;
+  let insideDistance = Infinity;
+  let outside = true;
+
+  for (const m of markets) {
+    const d = distanceMeters(coords, { latitude: m.latitude, longitude: m.longitude });
+    if (d <= m.radiusMeters && d < insideDistance) {
+      insideDistance = d;
+      insideMarketId = m.id;
+    }
+    if (d <= m.radiusMeters + EXIT_MARGIN_M) outside = false;
+  }
+
+  const inside = insideDistance !== Infinity;
   if (!inside && !outside) return;
 
   await prisma.$transaction(async (tx) => {
@@ -66,7 +72,7 @@ export async function processDriverPosition(
 
     const driver = await tx.user.findUnique({
       where: { id: driverId },
-      select: { atBase: true, atBaseSince: true },
+      select: { atBase: true, atBaseSince: true, atMarketId: true },
     });
     if (!driver) return;
 
@@ -79,24 +85,36 @@ export async function processDriverPosition(
 
     if (inside) {
       if (openTrip) await closeTrip(tx, openTrip, at);
-      if (driver.atBase !== true) {
-        await tx.user.update({ where: { id: driverId }, data: { atBase: true, atBaseSince: at } });
+      if (driver.atBase !== true || driver.atMarketId !== insideMarketId) {
+        await tx.user.update({
+          where: { id: driverId },
+          data: {
+            atBase: true,
+            atMarketId: insideMarketId,
+            ...(driver.atBase !== true ? { atBaseSince: at } : {}),
+          },
+        });
       }
       return;
     }
 
     if (openTrip) {
       if (driver.atBase !== false) {
-        await tx.user.update({ where: { id: driverId }, data: { atBase: false, atBaseSince: at } });
+        await tx.user.update({
+          where: { id: driverId },
+          data: { atBase: false, atBaseSince: at, atMarketId: null },
+        });
       }
       return;
     }
 
     let leftAt: Date | null = null;
     let estimated = false;
+    let leftMarketId: string | null = null;
 
     if (driver.atBase === true) {
       leftAt = at;
+      leftMarketId = driver.atMarketId ?? null;
     } else {
       const started = await tx.delivery.findFirst({
         where: { driverId, status: 'IN_TRANSIT', startedAt: { not: null } },
@@ -110,14 +128,19 @@ export async function processDriverPosition(
     }
 
     if (leftAt) {
-      const trip = await tx.driverTrip.create({ data: { driverId, leftAt, estimated } });
+      const trip = await tx.driverTrip.create({
+        data: { driverId, leftAt, estimated, marketId: leftMarketId },
+      });
       await tx.delivery.updateMany({
         where: { driverId, tripId: null, status: 'IN_TRANSIT' },
         data: { tripId: trip.id },
       });
     }
 
-    await tx.user.update({ where: { id: driverId }, data: { atBase: false, atBaseSince: at } });
+    await tx.user.update({
+      where: { id: driverId },
+      data: { atBase: false, atBaseSince: at, atMarketId: null },
+    });
   });
 }
 
