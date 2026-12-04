@@ -18,12 +18,7 @@ router.get('/deliveries', ...anyone, deliveryController.list);
 
 router.put('/deliveries/:id/start', deliveryController.start);
 router.put('/deliveries/:id/finish', deliveryController.finish);
-router.post('/deliveries/:id/postpone', deliveryController.postpone);
-router.post(
-  '/deliveries/:id/driver-cancel',
-  upload.single('photo'),
-  deliveryController.driverCancel,
-);
+router.post('/deliveries/:id/postpone', upload.single('photo'), deliveryController.postpone);
 router.post('/deliveries/:id/track', deliveryController.track);
 
 router.put('/deliveries/:id/cancel', ...staff, deliveryController.cancel);
