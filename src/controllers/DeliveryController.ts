@@ -4,6 +4,7 @@ import { Coords, parseCoords, parseEventDate, secondsBetween, toNumber } from '.
 import { buildPaymentData } from '../utils/paymentFields';
 import { currentTripIdFor, processDriverPosition } from '../utils/baseTrips';
 import { canAccessMarket, getAuth, marketFilter } from '../middlewares/auth';
+import { uploadDeliveryProof } from '../utils/storage';
 
 const prisma = new PrismaClient();
 
@@ -275,6 +276,7 @@ export class DeliveryController {
     }
   }
 
+  // Função para adiar entrega
   async postpone(req: Request, res: Response) {
     try {
       const { id } = req.params;
@@ -653,6 +655,82 @@ export class DeliveryController {
     } catch (error) {
       console.error(error);
       return res.status(500).json({ error: 'Erro ao atualizar a entrega.' });
+    }
+  }
+
+  async driverCancel(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const driverId =
+        typeof req.body?.driverId === 'string' && req.body.driverId.trim() !== ''
+          ? req.body.driverId.trim()
+          : null;
+      const rawReason = typeof req.body.reason === 'string' ? req.body.reason.trim() : '';
+      if (rawReason.length < 5) {
+        return res.json(400).json({
+          error: 'Informe o motivo de cancelamento (minimo de 5 caracteres).',
+        });
+      }
+      if (!req.file) {
+        return res.status(400).json({
+          error: 'É obrigatório enviar uma foto no local para cancelar a entrega.',
+        });
+      }
+      const coords = parseCoords(req.body.latitude, req.body.longitude);
+      if (!coords) {
+        return res.status(400).json({
+          error: 'É OBRIGATÓRIO O ENVIO DA LOCALIZAÇÃO GPS DO LOCAL DO CANCELAMENTO.',
+        });
+      }
+      const delivery = await prisma.delivery.findUnique({ where: { id } });
+      if (!delivery) {
+        return res.status(404).json({ error: 'Entrega não encontrada. ' });
+      }
+      if (delivery.driverId && driverId && delivery.driverId !== driverId) {
+        return res.status(403).json({ error: 'Esta entrega pertence a outro motorista.' });
+      }
+      if (delivery.status === 'CANCELED') {
+        return res.status(409).json({ error: 'Esta entrega já foi cancelada.' });
+      }
+
+      const occurredAt = parseEventDate(req.body.occurredAt);
+      const reason = rawReason.slice(0, 300);
+      const effectiveDriverId = delivery.driverId ?? driverId ?? null;
+      const photoUrl = await uploadDeliveryProof(id, req.file);
+
+      await prisma.deliveryAttempt.create({
+        data: {
+          deliveryId: id,
+          driverId: effectiveDriverId,
+          action: 'CANCELED',
+          reason,
+          photoUrl,
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          createdAt: occurredAt,
+        },
+      });
+      const updated = await prisma.delivery.update({
+        where: { id },
+        data: {
+          status: 'CANCELED',
+          canceledAt: occurredAt,
+          cancelReason: reason,
+        },
+        include: deliveryInclude,
+      });
+
+      if (effectiveDriverId) {
+        await updateDriverLastLocationIfNewer(effectiveDriverId, coords, occurredAt);
+        await processDriverPosition(effectiveDriverId, coords, occurredAt);
+      }
+      return res.json({
+        message: 'Entrega cancelada com sucesso!',
+        delivery: updated,
+      });
+    } catch (error) {
+      console.error(error);
+      return res.status(500).json({ error: 'Erro interno ao cancelar a entrega.' });
     }
   }
 }
