@@ -16,6 +16,11 @@ enum Role {
   DRIVER
 }
 
+enum OrderOrigin {
+  STORE
+  DELIVERY
+}
+
 model Market {
   id           String   @id @default(uuid())
   name         String
@@ -107,13 +112,14 @@ model Customer {
 }
 
 model Delivery {
-  id            String  @id @default(uuid())
+  id            String      @id @default(uuid())
   boxCount      Int
   paymentMethod String
   changeFor     Float?
-  isPaid        Boolean @default(false)
+  isPaid        Boolean     @default(false)
   amount        Float?
-  status        String  @default("PENDING")
+  status        String      @default("PENDING")
+  origin        OrderOrigin @default(STORE)
 
   description String?
 

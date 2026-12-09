@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { PrismaClient } from '@prisma/client';
+import { OrderOrigin, PrismaClient } from '@prisma/client';
 import { marketFilter } from '../middlewares/auth';
 
 const prisma = new PrismaClient();
@@ -22,6 +22,14 @@ function parseRangeDate(value: unknown, endOfDay: boolean): Date | null {
   return parsed;
 }
 
+function parseOptionalOrderOrigin(value: unknown): OrderOrigin | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toUpperCase();
+  if (normalized === 'DELIVERY') return OrderOrigin.DELIVERY;
+  if (normalized === 'STORE' || normalized === 'LOJA') return OrderOrigin.STORE;
+  return null;
+}
+
 export class AdminController {
   async getDashboard(req: Request, res: Response) {
     try {
@@ -34,16 +42,27 @@ export class AdminController {
 
       const driverParam = typeof req.query.driverId === 'string' ? req.query.driverId : 'ALL';
       const statusParam = typeof req.query.status === 'string' ? req.query.status : 'ALL';
+      const originFilter = parseOptionalOrderOrigin(req.query.origin);
       const searchParam =
         typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
 
       const isFiltered =
-        hasDateFilter || driverParam !== 'ALL' || statusParam !== 'ALL' || searchParam !== '';
+        hasDateFilter ||
+        driverParam !== 'ALL' ||
+        statusParam !== 'ALL' ||
+        originFilter !== null ||
+        searchParam !== '';
 
       const deliveryInclude = {
         customer: true,
         market: marketSelect,
         driver: { select: { id: true, name: true, email: true, role: true } },
+        attempts: {
+          orderBy: { createdAt: 'asc' as const },
+          include: {
+            driver: { select: { id: true, name: true } },
+          },
+        },
       };
 
       const baseWhere = hasDateFilter
@@ -82,6 +101,7 @@ export class AdminController {
           return false;
         }
         if (statusParam !== 'ALL' && d.status !== statusParam) return false;
+        if (originFilter && d.origin !== originFilter) return false;
         if (searchParam) {
           const matchesSearch =
             d.customer.name.toLowerCase().includes(searchParam) ||
@@ -140,6 +160,8 @@ export class AdminController {
       const totalToday = active.length;
       const completed = active.filter((d) => d.status === 'DELIVERED').length;
       const pending = totalToday - completed;
+      const storeCount = active.filter((d) => d.origin === OrderOrigin.STORE).length;
+      const deliveryCount = active.filter((d) => d.origin === OrderOrigin.DELIVERY).length;
 
       const avgMinutes = (values: number[]) =>
         values.length === 0
@@ -170,6 +192,8 @@ export class AdminController {
           completed,
           pending,
           canceled,
+          storeCount,
+          deliveryCount,
           avgIdleTime: avgMinutes(idleDurations),
           avgRouteTime: avgMinutes(routeDurations),
         },
@@ -237,7 +261,7 @@ export class AdminController {
 
   async getHistory(req: Request, res: Response) {
     try {
-      const { startDate, endDate, status } = req.query;
+      const { startDate, endDate, status, origin } = req.query;
 
       const start =
         parseRangeDate(startDate, false) ??
@@ -264,6 +288,8 @@ export class AdminController {
         statusWhere = { status };
       }
 
+      const originFilter = parseOptionalOrderOrigin(origin);
+
       const history = await prisma.delivery.findMany({
         where: {
           createdAt: {
@@ -271,12 +297,19 @@ export class AdminController {
             lte: end,
           },
           ...statusWhere,
+          ...(originFilter ? { origin: originFilter } : {}),
           ...marketFilter(req, res),
         },
         include: {
           customer: true,
           market: marketSelect,
           driver: { select: { id: true, name: true, email: true, role: true } },
+          attempts: {
+            orderBy: { createdAt: 'asc' as const },
+            include: {
+              driver: { select: { id: true, name: true } },
+            },
+          },
         },
         orderBy: { createdAt: 'desc' },
       });
