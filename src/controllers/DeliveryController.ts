@@ -441,6 +441,11 @@ export class DeliveryController {
         where: { id },
         data: {
           status: 'POSTPONED',
+          driverId: null,
+          tripId: null,
+          assignedAt: null,
+          assignedLatitude: null,
+          assignedLongitude: null,
           startedAt: null,
           startLatitude: null,
           startLongitude: null,
@@ -454,7 +459,7 @@ export class DeliveryController {
       }
 
       return res.json({
-        message: 'Entrega adiada com foto e localização registradas.',
+        message: 'Entrega adiada e devolvida ao caixa para nova atribuição.',
         delivery: updated,
       });
     } catch (error) {
@@ -760,10 +765,26 @@ export class DeliveryController {
               status: 'IN_TRANSIT',
             });
 
-            const wasReassigned = Boolean(existing.driverId);
-            const reason = wasReassigned
-              ? `Reatribuída de ${existing.driver?.name ?? 'motorista anterior'} para ${newDriverName ?? 'novo motorista'}`
-              : `Atribuída ao motorista ${newDriverName ?? ''}`.trim();
+            let previousDriverId = existing.driverId ?? null;
+            let previousDriverName = existing.driver?.name ?? null;
+            if (!previousDriverId) {
+              const previousDriverEvent = await prisma.deliveryAttempt.findFirst({
+                where: { deliveryId: id, driverId: { not: null } },
+                orderBy: { createdAt: 'desc' },
+                include: { driver: { select: { id: true, name: true } } },
+              });
+              previousDriverId = previousDriverEvent?.driverId ?? null;
+              previousDriverName = previousDriverEvent?.driver?.name ?? null;
+            }
+
+            const wasReassigned = Boolean(previousDriverId);
+            let reason = `Atribuída ao motorista ${newDriverName ?? ''}`.trim();
+            if (wasReassigned) {
+              reason =
+                previousDriverId === newDriverId
+                  ? `Reatribuída novamente ao motorista ${newDriverName ?? ''}`.trim()
+                  : `Reatribuída de ${previousDriverName ?? 'motorista anterior'} para ${newDriverName ?? 'novo motorista'}`;
+            }
 
             await prisma.deliveryAttempt.create({
               data: {
