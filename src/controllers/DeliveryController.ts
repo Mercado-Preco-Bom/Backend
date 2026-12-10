@@ -1,15 +1,15 @@
 import { Request, Response } from 'express';
-import { OrderOrigin, PrismaClient } from '@prisma/client';
+import { OrderOrigin } from '@prisma/client';
+import { prisma } from '../lib/prisma';
 import { Coords, parseCoords, parseEventDate, secondsBetween, toNumber } from '../utils/location';
 import { buildPaymentData } from '../utils/paymentFields';
 import { currentTripIdFor, processDriverPosition } from '../utils/baseTrips';
 import { canAccessMarket, getAuth, marketFilter } from '../middlewares/auth';
 import { uploadDeliveryProof } from '../utils/storage';
 
-const prisma = new PrismaClient();
-
 const ASSIGN_LOCATION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const MIN_POSTPONE_REASON_LENGTH = 5;
+const BRT_OFFSET_MS = 3 * 60 * 60 * 1000;
 
 const marketSelect = { select: { id: true, name: true } };
 
@@ -34,6 +34,21 @@ const deliveryInclude = {
     },
   },
 };
+
+interface DriverAssignmentSource {
+  name: string;
+  lastLatitude: number | null;
+  lastLongitude: number | null;
+  lastLocationAt: Date | null;
+}
+
+function getStartOfDayBRT(): Date {
+  const brtNow = new Date(Date.now() - BRT_OFFSET_MS);
+  const year = brtNow.getUTCFullYear();
+  const month = String(brtNow.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(brtNow.getUTCDate()).padStart(2, '0');
+  return new Date(`${year}-${month}-${day}T00:00:00.000-03:00`);
+}
 
 function parseOrderOrigin(value: unknown): OrderOrigin {
   if (typeof value === 'string') {
@@ -70,12 +85,7 @@ async function updateDriverLastLocationIfNewer(driverId: string, coords: Coords,
   }
 }
 
-async function buildAssignmentData(driverId: string) {
-  const driver = await prisma.user.findUnique({
-    where: { id: driverId },
-    select: { name: true, lastLatitude: true, lastLongitude: true, lastLocationAt: true },
-  });
-
+function buildAssignmentFromDriver(driver: DriverAssignmentSource | null) {
   const isFresh =
     !!driver?.lastLocationAt &&
     Date.now() - driver.lastLocationAt.getTime() <= ASSIGN_LOCATION_MAX_AGE_MS;
@@ -101,18 +111,27 @@ export class DeliveryController {
         req.body;
       const payment = buildPaymentData(req.body);
 
-      const customer = customerId
-        ? await prisma.customer.findUnique({
-            where: { id: customerId },
-            select: { id: true, marketId: true },
-          })
-        : null;
+      const [customer, driver, tripId] = await Promise.all([
+        customerId
+          ? prisma.customer.findUnique({
+              where: { id: customerId },
+              select: { id: true, marketId: true },
+            })
+          : Promise.resolve(null),
+        driverId
+          ? prisma.user.findUnique({
+              where: { id: driverId },
+              select: { name: true, lastLatitude: true, lastLongitude: true, lastLocationAt: true },
+            })
+          : Promise.resolve(null),
+        currentTripIdFor(driverId),
+      ]);
+
       if (!customer || !canAccessMarket(res, customer.marketId)) {
         return res.status(400).json({ error: 'Cliente não encontrado neste mercado.' });
       }
 
-      const assignment = driverId ? await buildAssignmentData(driverId) : null;
-      const tripId = await currentTripIdFor(driverId);
+      const assignment = driverId ? buildAssignmentFromDriver(driver) : null;
 
       const newDelivery = await prisma.delivery.create({
         data: {
@@ -163,11 +182,26 @@ export class DeliveryController {
       const auth = getAuth(res);
       const originFilter = parseOptionalOrderOrigin(req.query.origin);
       const baseWhere = auth.role === 'DRIVER' ? { driverId: auth.id } : marketFilter(req, res);
-      const where = originFilter ? { ...baseWhere, origin: originFilter } : baseWhere;
+      const startOfDay = getStartOfDayBRT();
+
+      const where = {
+        ...baseWhere,
+        ...(originFilter ? { origin: originFilter } : {}),
+        ...(req.query.all === 'true'
+          ? {}
+          : {
+              OR: [
+                { createdAt: { gte: startOfDay } },
+                { finishedAt: { gte: startOfDay } },
+                { status: { notIn: ['DELIVERED', 'CANCELED'] } },
+              ],
+            }),
+      };
 
       const deliveries = await prisma.delivery.findMany({
         where,
         include: deliveryInclude,
+        orderBy: { createdAt: 'desc' },
       });
       return res.json(deliveries);
     } catch (error) {
@@ -212,15 +246,19 @@ export class DeliveryController {
       }
 
       const effectiveDriverId = delivery.driverId ?? driverId ?? null;
-      let driverName = delivery.driver?.name ?? null;
-      if (!driverName && effectiveDriverId) {
-        const driverRow = await prisma.user.findUnique({
-          where: { id: effectiveDriverId },
-          select: { name: true },
-        });
-        driverName = driverRow?.name ?? null;
-      }
+      const [driverRow, resolvedTripId] = await Promise.all([
+        !delivery.driver?.name && effectiveDriverId
+          ? prisma.user.findUnique({
+              where: { id: effectiveDriverId },
+              select: { name: true },
+            })
+          : Promise.resolve(null),
+        delivery.status === 'POSTPONED' || !delivery.tripId
+          ? currentTripIdFor(effectiveDriverId)
+          : Promise.resolve(delivery.tripId),
+      ]);
 
+      const driverName = delivery.driver?.name ?? driverRow?.name ?? null;
       const assignmentFallback = delivery.assignedAt
         ? {}
         : {
@@ -229,27 +267,21 @@ export class DeliveryController {
             assignedLongitude: coords?.longitude ?? null,
           };
 
-      const tripId =
-        delivery.status === 'POSTPONED'
-          ? await currentTripIdFor(effectiveDriverId)
-          : (delivery.tripId ?? (await currentTripIdFor(effectiveDriverId)));
-
-      if (!delivery.assignedAt && effectiveDriverId) {
-        await prisma.deliveryAttempt.create({
-          data: {
-            deliveryId: id,
-            driverId: effectiveDriverId,
-            action: 'ASSIGNED',
-            reason: `Atribuída ao motorista ${driverName ?? ''}`.trim(),
-            latitude: coords?.latitude ?? null,
-            longitude: coords?.longitude ?? null,
-            createdAt: startedAt,
-          },
-        });
-      }
-
-      await prisma.deliveryAttempt.create({
-        data: {
+      const attemptsToCreate = [
+        ...(!delivery.assignedAt && effectiveDriverId
+          ? [
+              {
+                deliveryId: id,
+                driverId: effectiveDriverId,
+                action: 'ASSIGNED',
+                reason: `Atribuída ao motorista ${driverName ?? ''}`.trim(),
+                latitude: coords?.latitude ?? null,
+                longitude: coords?.longitude ?? null,
+                createdAt: startedAt,
+              },
+            ]
+          : []),
+        {
           deliveryId: id,
           driverId: effectiveDriverId,
           action: 'STARTED',
@@ -260,14 +292,16 @@ export class DeliveryController {
           longitude: coords?.longitude ?? null,
           createdAt: startedAt,
         },
-      });
+      ];
+
+      await prisma.deliveryAttempt.createMany({ data: attemptsToCreate });
 
       const updated = await prisma.delivery.update({
         where: { id },
         data: {
           status: 'IN_TRANSIT',
           driverId: effectiveDriverId,
-          tripId: tripId ?? null,
+          tripId: resolvedTripId ?? null,
           startedAt,
           startLatitude: coords?.latitude ?? null,
           startLongitude: coords?.longitude ?? null,
@@ -277,8 +311,10 @@ export class DeliveryController {
       });
 
       if (coords && effectiveDriverId) {
-        await updateDriverLastLocationIfNewer(effectiveDriverId, coords, startedAt);
-        await processDriverPosition(effectiveDriverId, coords, startedAt);
+        await Promise.all([
+          updateDriverLastLocationIfNewer(effectiveDriverId, coords, startedAt),
+          processDriverPosition(effectiveDriverId, coords, startedAt),
+        ]);
       }
 
       return res.json({
@@ -358,8 +394,10 @@ export class DeliveryController {
       });
 
       if (coords && delivery.driverId) {
-        await updateDriverLastLocationIfNewer(delivery.driverId, coords, finishedAt);
-        await processDriverPosition(delivery.driverId, coords, finishedAt);
+        await Promise.all([
+          updateDriverLastLocationIfNewer(delivery.driverId, coords, finishedAt),
+          processDriverPosition(delivery.driverId, coords, finishedAt),
+        ]);
       }
 
       return res.json({
@@ -454,8 +492,10 @@ export class DeliveryController {
       });
 
       if (effectiveDriverId) {
-        await updateDriverLastLocationIfNewer(effectiveDriverId, coords, occurredAt);
-        await processDriverPosition(effectiveDriverId, coords, occurredAt);
+        await Promise.all([
+          updateDriverLastLocationIfNewer(effectiveDriverId, coords, occurredAt),
+          processDriverPosition(effectiveDriverId, coords, occurredAt),
+        ]);
       }
 
       return res.json({
@@ -528,17 +568,11 @@ export class DeliveryController {
 
       if (delivery.driverId) {
         const last = valid[valid.length - 1];
-        await updateDriverLastLocationIfNewer(
-          delivery.driverId,
-          { latitude: last.latitude, longitude: last.longitude },
-          last.recordedAt,
-        );
-        await processDriverPosition(
-          delivery.driverId,
-          { latitude: last.latitude, longitude: last.longitude },
-          last.recordedAt,
-          last.accuracy,
-        );
+        const lastCoords = { latitude: last.latitude, longitude: last.longitude };
+        await Promise.all([
+          updateDriverLastLocationIfNewer(delivery.driverId, lastCoords, last.recordedAt),
+          processDriverPosition(delivery.driverId, lastCoords, last.recordedAt, last.accuracy),
+        ]);
       }
 
       return res.json({ saved: valid.length });
@@ -695,11 +729,37 @@ export class DeliveryController {
       const { id } = req.params;
       const { boxCount, paymentMethod, changeFor, customerId, description } = req.body;
       const payment = buildPaymentData(req.body);
+      const hasDriverField = 'driverId' in req.body;
+      const newDriverId: string | null =
+        hasDriverField && typeof req.body.driverId === 'string' && req.body.driverId !== ''
+          ? req.body.driverId
+          : null;
 
-      const existing = await prisma.delivery.findUnique({
-        where: { id },
-        include: { driver: { select: { id: true, name: true } } },
-      });
+      const [existing, customer, newDriver] = await Promise.all([
+        prisma.delivery.findUnique({
+          where: { id },
+          include: { driver: { select: { id: true, name: true } } },
+        }),
+        customerId !== undefined
+          ? prisma.customer.findUnique({
+              where: { id: customerId },
+              select: { id: true, marketId: true },
+            })
+          : Promise.resolve(null),
+        hasDriverField && newDriverId
+          ? prisma.user.findUnique({
+              where: { id: newDriverId },
+              select: {
+                role: true,
+                name: true,
+                lastLatitude: true,
+                lastLongitude: true,
+                lastLocationAt: true,
+              },
+            })
+          : Promise.resolve(null),
+      ]);
+
       if (!existing || !canAccessMarket(res, existing.marketId)) {
         return res.status(404).json({ error: 'Entrega não encontrada.' });
       }
@@ -710,10 +770,6 @@ export class DeliveryController {
       }
 
       if (customerId !== undefined) {
-        const customer = await prisma.customer.findUnique({
-          where: { id: customerId },
-          select: { id: true, marketId: true },
-        });
         if (!customer) return res.status(400).json({ error: 'Cliente não encontrado.' });
         if (customer.marketId !== existing.marketId) {
           return res.status(400).json({ error: 'Este cliente pertence a outro mercado.' });
@@ -724,12 +780,7 @@ export class DeliveryController {
         'origin' in req.body ? { origin: parseOrderOrigin(req.body.origin) } : {};
 
       const driverChange: Record<string, unknown> = {};
-      if ('driverId' in req.body) {
-        const newDriverId: string | null =
-          typeof req.body.driverId === 'string' && req.body.driverId !== ''
-            ? req.body.driverId
-            : null;
-
+      if (hasDriverField) {
         const changed = newDriverId !== existing.driverId;
         const reopenPostponed = existing.status === 'POSTPONED' && Boolean(newDriverId);
 
@@ -739,16 +790,8 @@ export class DeliveryController {
             .json({ error: 'Entrega já finalizada: não dá para trocar o motorista.' });
         }
 
-        let newDriverName: string | null = null;
-        if (newDriverId) {
-          const driver = await prisma.user.findUnique({
-            where: { id: newDriverId },
-            select: { role: true, name: true },
-          });
-          if (!driver || driver.role !== 'DRIVER') {
-            return res.status(400).json({ error: 'Motorista inválido.' });
-          }
-          newDriverName = driver.name;
+        if (newDriverId && (!newDriver || newDriver.role !== 'DRIVER')) {
+          return res.status(400).json({ error: 'Motorista inválido.' });
         }
 
         if (changed || reopenPostponed) {
@@ -756,10 +799,21 @@ export class DeliveryController {
           driverChange.startedAt = null;
           driverChange.startLatitude = null;
           driverChange.startLongitude = null;
-          driverChange.tripId = await currentTripIdFor(newDriverId);
 
           if (newDriverId) {
-            const assignment = await buildAssignmentData(newDriverId);
+            const assignment = buildAssignmentFromDriver(newDriver);
+            const [tripId, previousDriverEvent] = await Promise.all([
+              currentTripIdFor(newDriverId),
+              existing.driverId
+                ? Promise.resolve(null)
+                : prisma.deliveryAttempt.findFirst({
+                    where: { deliveryId: id, driverId: { not: null } },
+                    orderBy: { createdAt: 'desc' },
+                    include: { driver: { select: { id: true, name: true } } },
+                  }),
+            ]);
+
+            tripId: null;
             Object.assign(driverChange, {
               assignedAt: assignment.assignedAt,
               assignedLatitude: assignment.assignedLatitude,
@@ -767,17 +821,10 @@ export class DeliveryController {
               status: 'IN_TRANSIT',
             });
 
-            let previousDriverId = existing.driverId ?? null;
-            let previousDriverName = existing.driver?.name ?? null;
-            if (!previousDriverId) {
-              const previousDriverEvent = await prisma.deliveryAttempt.findFirst({
-                where: { deliveryId: id, driverId: { not: null } },
-                orderBy: { createdAt: 'desc' },
-                include: { driver: { select: { id: true, name: true } } },
-              });
-              previousDriverId = previousDriverEvent?.driverId ?? null;
-              previousDriverName = previousDriverEvent?.driver?.name ?? null;
-            }
+            const previousDriverId = existing.driverId ?? previousDriverEvent?.driverId ?? null;
+            const previousDriverName =
+              existing.driver?.name ?? previousDriverEvent?.driver?.name ?? null;
+            const newDriverName = assignment.driverName;
 
             const wasReassigned = Boolean(previousDriverId);
             let reason = `Atribuída ao motorista ${newDriverName ?? ''}`.trim();
@@ -800,6 +847,7 @@ export class DeliveryController {
               },
             });
           } else {
+            driverChange.tripId = await currentTripIdFor(null);
             Object.assign(driverChange, {
               status: 'PENDING',
               assignedAt: null,
@@ -820,7 +868,7 @@ export class DeliveryController {
             });
           }
         } else if (newDriverId && !existing.assignedAt) {
-          const assignment = await buildAssignmentData(newDriverId);
+          const assignment = buildAssignmentFromDriver(newDriver);
           Object.assign(driverChange, {
             assignedAt: assignment.assignedAt,
             assignedLatitude: assignment.assignedLatitude,
@@ -831,7 +879,7 @@ export class DeliveryController {
               deliveryId: id,
               driverId: newDriverId,
               action: 'ASSIGNED',
-              reason: `Atribuída ao motorista ${newDriverName ?? ''}`.trim(),
+              reason: `Atribuída ao motorista ${assignment.driverName ?? ''}`.trim(),
               latitude: assignment.assignedLatitude,
               longitude: assignment.assignedLongitude,
               createdAt: assignment.assignedAt,

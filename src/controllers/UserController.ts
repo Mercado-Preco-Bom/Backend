@@ -1,12 +1,13 @@
 import { Request, Response } from 'express';
-import { PrismaClient, Role } from '@prisma/client';
+import { Role } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import { prisma } from '../lib/prisma';
 import { parseCoords, parseEventDate, toNumber } from '../utils/location';
 import { processDriverPosition } from '../utils/baseTrips';
 import { getAuth, JWT_SECRET } from '../middlewares/auth';
 
-const prisma = new PrismaClient();
+// const prisma = new PrismaClient();
 
 const userSelect = {
   id: true,
@@ -195,14 +196,24 @@ export class UserController {
 
       const lastLocationAt = parseEventDate(req.body.recordedAt);
 
-      await prisma.user.update({
+      const current = await prisma.user.findUnique({
         where: { id },
-        data: {
-          lastLatitude: coords.latitude,
-          lastLongitude: coords.longitude,
-          lastLocationAt,
-        },
+        select: { lastLocationAt: true },
       });
+
+      if (
+        !current?.lastLocationAt ||
+        lastLocationAt.getTime() >= current.lastLocationAt.getTime()
+      ) {
+        await prisma.user.update({
+          where: { id },
+          data: {
+            lastLatitude: coords.latitude,
+            lastLongitude: coords.longitude,
+            lastLocationAt,
+          },
+        });
+      }
 
       await processDriverPosition(id, coords, lastLocationAt, toNumber(req.body.accuracy));
 

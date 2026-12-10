@@ -1,13 +1,21 @@
 import { Request, Response } from 'express';
-import { OrderOrigin, PrismaClient } from '@prisma/client';
+import { OrderOrigin } from '@prisma/client';
+import { prisma } from '../lib/prisma';
 import { marketFilter } from '../middlewares/auth';
-
-const prisma = new PrismaClient();
 
 const marketSelect = { select: { id: true, name: true } };
 
 const SIGNAL_LOST_THRESHOLD_MS = 2 * 60 * 1000;
 const DISCONNECTED_THRESHOLD_MS = 8 * 60 * 60 * 1000;
+const BRT_OFFSET_MS = 3 * 60 * 60 * 1000;
+
+function getDayBoundaryBRT(daysOffset = 0, endOfDay = false): Date {
+  const brtDate = new Date(Date.now() - BRT_OFFSET_MS + daysOffset * 24 * 60 * 60 * 1000);
+  const year = brtDate.getUTCFullYear();
+  const month = String(brtDate.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(brtDate.getUTCDate()).padStart(2, '0');
+  return new Date(`${year}-${month}-${day}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}-03:00`);
+}
 
 function parseRangeDate(value: unknown, endOfDay: boolean): Date | null {
   if (typeof value !== 'string' || !value.trim()) return null;
@@ -17,9 +25,11 @@ function parseRangeDate(value: unknown, endOfDay: boolean): Date | null {
   }
   const parsed = new Date(trimmed);
   if (Number.isNaN(parsed.getTime())) return null;
-  if (endOfDay) parsed.setHours(23, 59, 59, 999);
-  else parsed.setHours(0, 0, 0, 0);
-  return parsed;
+  const brtDate = new Date(parsed.getTime() - BRT_OFFSET_MS);
+  const year = brtDate.getUTCFullYear();
+  const month = String(brtDate.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(brtDate.getUTCDate()).padStart(2, '0');
+  return new Date(`${year}-${month}-${day}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}-03:00`);
 }
 
 function parseOptionalOrderOrigin(value: unknown): OrderOrigin | null {
@@ -33,8 +43,7 @@ function parseOptionalOrderOrigin(value: unknown): OrderOrigin | null {
 export class AdminController {
   async getDashboard(req: Request, res: Response) {
     try {
-      const startOfDay = new Date();
-      startOfDay.setHours(0, 0, 0, 0);
+      const startOfDay = getDayBoundaryBRT(0, false);
 
       const parsedStart = parseRangeDate(req.query.startDate, false);
       const parsedEnd = parseRangeDate(req.query.endDate, true);
@@ -75,23 +84,39 @@ export class AdminController {
         : {
             OR: [
               { createdAt: { gte: startOfDay } },
+              { finishedAt: { gte: startOfDay } },
               { status: { notIn: ['DELIVERED', 'CANCELED'] } },
             ],
           };
 
-      const allDeliveries = await prisma.delivery.findMany({
-        where: baseWhere,
-        include: deliveryInclude,
-        orderBy: { createdAt: 'desc' },
-      });
+      const [allDeliveries, filteredLiveDeliveries, marketRows, drivers] = await Promise.all([
+        prisma.delivery.findMany({
+          where: baseWhere,
+          include: deliveryInclude,
+          orderBy: { createdAt: 'desc' },
+        }),
+        isFiltered
+          ? prisma.delivery.findMany({
+              where: { status: 'IN_TRANSIT' },
+              include: deliveryInclude,
+            })
+          : Promise.resolve(null),
+        prisma.market.findMany({ select: { id: true, name: true } }),
+        prisma.user.findMany({
+          where: { role: 'DRIVER' },
+          select: {
+            id: true,
+            name: true,
+            lastLatitude: true,
+            lastLongitude: true,
+            lastLocationAt: true,
+            atBase: true,
+            atMarketId: true,
+          },
+        }),
+      ]);
 
-      const liveDeliveries = isFiltered
-        ? await prisma.delivery.findMany({
-            where: { status: 'IN_TRANSIT' },
-            include: deliveryInclude,
-          })
-        : allDeliveries;
-
+      const liveDeliveries = filteredLiveDeliveries ?? allDeliveries;
       const { marketId: selectedMarketId } = marketFilter(req, res);
 
       const deliveries = allDeliveries.filter((d) => {
@@ -113,20 +138,7 @@ export class AdminController {
         return true;
       });
 
-      const marketRows = await prisma.market.findMany({ select: { id: true, name: true } });
       const marketNameById = new Map(marketRows.map((m) => [m.id, m.name]));
-
-      const drivers = await prisma.user.findMany({
-        where: { role: 'DRIVER' },
-        select: {
-          id: true,
-          name: true,
-          lastLatitude: true,
-          lastLongitude: true,
-          lastLocationAt: true,
-        },
-      });
-
       const tripIds = [...new Set(deliveries.map((d) => d.tripId).filter((t): t is string => !!t))];
 
       const trips = await prisma.driverTrip.findMany({
@@ -147,13 +159,6 @@ export class AdminController {
           marketId: true,
         },
       });
-
-      const driversBase = await prisma.user.findMany({
-        where: { role: 'DRIVER' },
-        select: { id: true, atBase: true, atMarketId: true },
-      });
-      const atBaseById = new Map(driversBase.map((d) => [d.id, d.atBase]));
-      const atMarketById = new Map(driversBase.map((d) => [d.id, d.atMarketId]));
 
       const active = deliveries.filter((d) => d.status !== 'CANCELED');
       const canceled = deliveries.length - active.length;
@@ -210,7 +215,7 @@ export class AdminController {
           let status: 'EM_ROTA' | 'VOLTANDO' | 'NO_MERCADO' | 'INDEFINIDO' = 'INDEFINIDO';
           if (inTransit) status = 'EM_ROTA';
           else if (openTrip) status = 'VOLTANDO';
-          else if (atBaseById.get(driver.id) === true) status = 'NO_MERCADO';
+          else if (driver.atBase === true) status = 'NO_MERCADO';
 
           let connectionStatus: 'ONLINE' | 'SINAL_PERDIDO' | 'DESCONECTADO' = 'DESCONECTADO';
           if (driver.lastLocationAt && driver.lastLocationAt.getTime() > 1000) {
@@ -229,10 +234,10 @@ export class AdminController {
             queuedCount,
             openTripLeftAt: openTrip?.leftAt ?? null,
             currentMarket:
-              status === 'NO_MERCADO' && atMarketById.get(driver.id)
+              status === 'NO_MERCADO' && driver.atMarketId
                 ? {
-                    id: atMarketById.get(driver.id) as string,
-                    name: marketNameById.get(atMarketById.get(driver.id) as string) ?? null,
+                    id: driver.atMarketId,
+                    name: marketNameById.get(driver.atMarketId) ?? null,
                   }
                 : null,
             connectionStatus,
@@ -263,20 +268,8 @@ export class AdminController {
     try {
       const { startDate, endDate, status, origin } = req.query;
 
-      const start =
-        parseRangeDate(startDate, false) ??
-        (() => {
-          const d = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-          d.setHours(0, 0, 0, 0);
-          return d;
-        })();
-      const end =
-        parseRangeDate(endDate, true) ??
-        (() => {
-          const d = new Date();
-          d.setHours(23, 59, 59, 999);
-          return d;
-        })();
+      const start = parseRangeDate(startDate, false) ?? getDayBoundaryBRT(-30, false);
+      const end = parseRangeDate(endDate, true) ?? getDayBoundaryBRT(0, true);
 
       let statusWhere: { status?: string } = { status: 'DELIVERED' };
       if (status === 'ALL') {
