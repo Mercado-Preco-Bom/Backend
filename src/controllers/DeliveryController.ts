@@ -731,6 +731,8 @@ export class DeliveryController {
             : null;
 
         const changed = newDriverId !== existing.driverId;
+        const reopenPostponed = existing.status === 'POSTPONED' && Boolean(newDriverId);
+
         if (changed && existing.status === 'DELIVERED') {
           return res
             .status(409)
@@ -749,7 +751,7 @@ export class DeliveryController {
           newDriverName = driver.name;
         }
 
-        if (changed) {
+        if (changed || reopenPostponed) {
           driverChange.driverId = newDriverId;
           driverChange.startedAt = null;
           driverChange.startLatitude = null;
