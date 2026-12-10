@@ -198,11 +198,16 @@ export class DeliveryController {
             }),
       };
 
+      //Mudança, apagar depois
+      console.time('prisma-list-deliveries');
       const deliveries = await prisma.delivery.findMany({
         where,
         include: deliveryInclude,
         orderBy: { createdAt: 'desc' },
       });
+      //Mudança, apagar depois
+      console.timeEnd('prisma-list-deliveries');
+
       return res.json(deliveries);
     } catch (error) {
       console.error(error);
