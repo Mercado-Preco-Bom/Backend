@@ -4,6 +4,20 @@ import { prisma } from '../lib/prisma';
 import { marketFilter } from '../middlewares/auth';
 
 const marketSelect = { select: { id: true, name: true } };
+const vehicleSelect = { select: { id: true, name: true, plate: true } };
+
+const deliveryInclude = {
+  customer: true,
+  market: marketSelect,
+  driver: { select: { id: true, name: true, email: true, role: true } },
+  vehicle: vehicleSelect,
+  attempts: {
+    orderBy: { createdAt: 'asc' as const },
+    include: {
+      driver: { select: { id: true, name: true } },
+    },
+  },
+};
 
 const SIGNAL_LOST_THRESHOLD_MS = 2 * 60 * 1000;
 const DISCONNECTED_THRESHOLD_MS = 8 * 60 * 60 * 1000;
@@ -62,18 +76,6 @@ export class AdminController {
         originFilter !== null ||
         searchParam !== '';
 
-      const deliveryInclude = {
-        customer: true,
-        market: marketSelect,
-        driver: { select: { id: true, name: true, email: true, role: true } },
-        attempts: {
-          orderBy: { createdAt: 'asc' as const },
-          include: {
-            driver: { select: { id: true, name: true } },
-          },
-        },
-      };
-
       const baseWhere = hasDateFilter
         ? {
             createdAt: {
@@ -131,6 +133,8 @@ export class AdminController {
           const matchesSearch =
             d.customer.name.toLowerCase().includes(searchParam) ||
             (d.driver?.name.toLowerCase().includes(searchParam) ?? false) ||
+            (d.vehicle?.name.toLowerCase().includes(searchParam) ?? false) ||
+            (d.vehicle?.plate.toLowerCase().includes(searchParam) ?? false) ||
             (d.customer.neighborhood?.toLowerCase().includes(searchParam) ?? false) ||
             (d.market?.name?.toLowerCase().includes(searchParam) ?? false);
           if (!matchesSearch) return false;
@@ -293,17 +297,7 @@ export class AdminController {
           ...(originFilter ? { origin: originFilter } : {}),
           ...marketFilter(req, res),
         },
-        include: {
-          customer: true,
-          market: marketSelect,
-          driver: { select: { id: true, name: true, email: true, role: true } },
-          attempts: {
-            orderBy: { createdAt: 'asc' as const },
-            include: {
-              driver: { select: { id: true, name: true } },
-            },
-          },
-        },
+        include: deliveryInclude,
         orderBy: { createdAt: 'desc' },
       });
 

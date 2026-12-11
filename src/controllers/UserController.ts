@@ -40,7 +40,7 @@ async function resolveMarketForRole(
 const getPrismaRole = (roleString?: string): Role => {
   if (roleString === 'ADMIN') return Role.ADMIN;
   if (roleString === 'CAIXA' || roleString === 'CASHIER') return Role.CASHIER;
-  return Role.DRIVER; // MOTORISTA é o padrão
+  return Role.DRIVER;
 };
 
 export class UserController {

@@ -36,6 +36,18 @@ model Market {
   deliveries Delivery[]
 }
 
+model Vehicle {
+  id        String   @id @default(uuid())
+  name      String
+  plate     String   @unique
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  deliveries Delivery[]
+
+  @@index([active])
+}
+
 model User {
   id        String   @id @default(uuid())
   name      String
@@ -155,6 +167,9 @@ model Delivery {
   driverId String?
   driver   User?   @relation("DriverDeliveries", fields: [driverId], references: [id])
 
+  vehicleId    String?
+  vehicle      Vehicle?     @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+
   trackPoints DeliveryTrackPoint[]
   attempts    DeliveryAttempt[]
 
@@ -164,6 +179,7 @@ model Delivery {
   @@index([createdAt])
   @@index([finishedAt])
   @@index([tripId])
+  @@index([vehicleId])
 }
 
 model DeliveryAttempt {
