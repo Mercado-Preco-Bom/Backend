@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import { getAuth } from '../middlewares/auth';
 
+const VEHICLES_CACHE_TTL_MS = 60 * 1000;
+
 const vehicleSelect = {
   id: true,
   name: true,
@@ -10,6 +12,40 @@ const vehicleSelect = {
   createdAt: true,
   _count: { select: { deliveries: true } },
 };
+
+interface CachedVehicleRow {
+  id: string;
+  name: string;
+  plate: string;
+  active: boolean;
+  createdAt: Date;
+  _count: { deliveries: number };
+}
+
+let vehiclesCache: { data: CachedVehicleRow[]; expiresAt: number } | null = null;
+
+export function invalidateVehiclesCache() {
+  vehiclesCache = null;
+}
+
+async function getAllVehiclesCached(): Promise<CachedVehicleRow[]> {
+  const now = Date.now();
+  if (vehiclesCache && vehiclesCache.expiresAt > now) {
+    return vehiclesCache.data;
+  }
+
+  const vehicles = await prisma.vehicle.findMany({
+    select: vehicleSelect,
+    orderBy: [{ active: 'desc' }, { name: 'asc' }],
+  });
+
+  vehiclesCache = {
+    data: vehicles,
+    expiresAt: now + VEHICLES_CACHE_TTL_MS,
+  };
+
+  return vehicles;
+}
 
 const normalizePlate = (raw: unknown): string => {
   if (typeof raw !== 'string') return '';
@@ -22,16 +58,8 @@ export class VehicleController {
       const auth = getAuth(res);
       const onlyActive = req.query.active === 'true' || auth.role !== 'ADMIN';
 
-      const where: { active?: boolean } = {};
-      if (onlyActive) {
-        where.active = true;
-      }
-
-      const vehicles = await prisma.vehicle.findMany({
-        where,
-        select: vehicleSelect,
-        orderBy: [{ active: 'desc' }, { name: 'asc' }],
-      });
+      const allVehicles = await getAllVehiclesCached();
+      const vehicles = onlyActive ? allVehicles.filter((v) => v.active) : allVehicles;
 
       return res.json(vehicles);
     } catch (error) {
@@ -62,6 +90,7 @@ export class VehicleController {
         select: vehicleSelect,
       });
 
+      invalidateVehiclesCache();
       return res.status(201).json(created);
     } catch (error) {
       console.error(error);
@@ -117,6 +146,7 @@ export class VehicleController {
         select: vehicleSelect,
       });
 
+      invalidateVehiclesCache();
       return res.json(updated);
     } catch (error) {
       console.error(error);
@@ -135,6 +165,7 @@ export class VehicleController {
       }
 
       await prisma.vehicle.delete({ where: { id } });
+      invalidateVehiclesCache();
       return res.status(204).send();
     } catch (error) {
       console.error(error);

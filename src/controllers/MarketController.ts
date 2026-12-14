@@ -1,10 +1,50 @@
 import { Request, Response } from 'express';
-import { PrismaClient } from '@prisma/client';
-import { getAuth } from '../middlewares/auth';
+import { prisma } from '../lib/prisma';
+import { getAuth, invalidateAuthCache } from '../middlewares/auth';
 import { parseCoords, toNumber } from '../utils/location';
 import { DEFAULT_RADIUS_M, invalidateMarketsCache } from '../utils/markets';
 
-const prisma = new PrismaClient();
+const MARKETS_LIST_TTL_MS = 60 * 1000;
+
+const queryAllMarkets = () =>
+  prisma.market.findMany({
+    orderBy: { createdAt: 'asc' },
+    include: { _count: { select: { users: true, customers: true, deliveries: true } } },
+  });
+
+type CachedMarketRow = Awaited<ReturnType<typeof queryAllMarkets>>[number];
+type MarketNameMap = Map<string, string>;
+
+let marketsListCache: { data: CachedMarketRow[]; expiresAt: number } | null = null;
+
+export function invalidateMarketListCache() {
+  marketsListCache = null;
+}
+
+async function getAllMarketsCached(): Promise<CachedMarketRow[]> {
+  const now = Date.now();
+  if (marketsListCache && marketsListCache.expiresAt > now) {
+    return marketsListCache.data;
+  }
+
+  const markets = await queryAllMarkets();
+
+  marketsListCache = {
+    data: markets,
+    expiresAt: now + MARKETS_LIST_TTL_MS,
+  };
+
+  return markets;
+}
+
+export async function getCachedMarketNameMap(): Promise<MarketNameMap> {
+  const markets = await getAllMarketsCached();
+  const map: MarketNameMap = new Map();
+  for (const market of markets) {
+    map.set(market.id, market.name);
+  }
+  return map;
+}
 
 const cleanText = (value: unknown): string | null => {
   const text = typeof value === 'string' ? value.trim() : '';
@@ -22,11 +62,11 @@ export class MarketController {
   async list(req: Request, res: Response) {
     try {
       const auth = getAuth(res);
-      const markets = await prisma.market.findMany({
-        where: auth.role === 'ADMIN' ? {} : { id: auth.marketId ?? '__none__' },
-        orderBy: { createdAt: 'asc' },
-        include: { _count: { select: { users: true, customers: true, deliveries: true } } },
-      });
+      const allMarkets = await getAllMarketsCached();
+      const markets =
+        auth.role === 'ADMIN'
+          ? allMarkets
+          : allMarkets.filter((m) => m.id === (auth.marketId ?? '__none__'));
       return res.json(markets);
     } catch (error) {
       console.error(error);
@@ -55,6 +95,7 @@ export class MarketController {
         data: { name, address: cleanText(req.body.address), ...coords, radiusMeters: radius },
       });
       invalidateMarketsCache();
+      invalidateMarketListCache();
       return res.status(201).json(market);
     } catch (error) {
       console.error(error);
@@ -95,6 +136,8 @@ export class MarketController {
 
       const market = await prisma.market.update({ where: { id }, data });
       invalidateMarketsCache();
+      invalidateMarketListCache();
+      invalidateAuthCache();
       return res.json(market);
     } catch (error) {
       console.error(error);
@@ -105,13 +148,15 @@ export class MarketController {
   async delete(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const market = await prisma.market.findUnique({
-        where: { id },
-        include: { _count: { select: { users: true, customers: true, deliveries: true } } },
-      });
+      const [market, total] = await Promise.all([
+        prisma.market.findUnique({
+          where: { id },
+          include: { _count: { select: { users: true, customers: true, deliveries: true } } },
+        }),
+        prisma.market.count(),
+      ]);
       if (!market) return res.status(404).json({ error: 'Mercado não encontrado.' });
 
-      const total = await prisma.market.count();
       if (total <= 1) {
         return res.status(409).json({ error: 'Não dá para excluir o único mercado do sistema.' });
       }
@@ -129,6 +174,8 @@ export class MarketController {
 
       await prisma.market.delete({ where: { id } });
       invalidateMarketsCache();
+      invalidateMarketListCache();
+      invalidateAuthCache();
       return res.status(204).send();
     } catch (error) {
       console.error(error);

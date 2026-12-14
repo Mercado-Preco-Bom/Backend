@@ -1,7 +1,8 @@
 import { Request, Response } from 'express';
-import { OrderOrigin } from '@prisma/client';
+import { OrderOrigin, Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { marketFilter } from '../middlewares/auth';
+import { getCachedMarketNameMap } from './MarketController';
 
 const marketSelect = { select: { id: true, name: true } };
 const vehicleSelect = { select: { id: true, name: true, plate: true } };
@@ -13,10 +14,23 @@ const deliveryInclude = {
   vehicle: vehicleSelect,
   attempts: {
     orderBy: { createdAt: 'asc' as const },
-    include: {
+    select: {
+      id: true,
+      action: true,
+      reason: true,
+      createdAt: true,
       driver: { select: { id: true, name: true } },
     },
   },
+};
+
+const tripSelect = {
+  id: true,
+  driverId: true,
+  leftAt: true,
+  returnedAt: true,
+  estimated: true,
+  marketId: true,
 };
 
 const SIGNAL_LOST_THRESHOLD_MS = 2 * 60 * 1000;
@@ -68,6 +82,7 @@ export class AdminController {
       const originFilter = parseOptionalOrderOrigin(req.query.origin);
       const searchParam =
         typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+      const { marketId: selectedMarketId } = marketFilter(req, res);
 
       const isFiltered =
         hasDateFilter ||
@@ -76,7 +91,7 @@ export class AdminController {
         originFilter !== null ||
         searchParam !== '';
 
-      const baseWhere = hasDateFilter
+      const baseWhere: Prisma.DeliveryWhereInput = hasDateFilter
         ? {
             createdAt: {
               ...(parsedStart ? { gte: parsedStart } : {}),
@@ -91,35 +106,64 @@ export class AdminController {
             ],
           };
 
-      const [allDeliveries, filteredLiveDeliveries, marketRows, drivers] = await Promise.all([
-        prisma.delivery.findMany({
-          where: baseWhere,
-          include: deliveryInclude,
-          orderBy: { createdAt: 'desc' },
-        }),
-        isFiltered
-          ? prisma.delivery.findMany({
-              where: { status: 'IN_TRANSIT' },
-              include: deliveryInclude,
-            })
-          : Promise.resolve(null),
-        prisma.market.findMany({ select: { id: true, name: true } }),
-        prisma.user.findMany({
-          where: { role: 'DRIVER' },
-          select: {
-            id: true,
-            name: true,
-            lastLatitude: true,
-            lastLongitude: true,
-            lastLocationAt: true,
-            atBase: true,
-            atMarketId: true,
-          },
-        }),
-      ]);
+      if (isFiltered) {
+        if (selectedMarketId) baseWhere.marketId = selectedMarketId;
+        if (driverParam === 'NONE') baseWhere.driverId = null;
+        else if (driverParam !== 'ALL') baseWhere.driverId = driverParam;
+        if (statusParam !== 'ALL') baseWhere.status = statusParam;
+        if (originFilter) baseWhere.origin = originFilter;
+      }
+
+      const initialTripsWhere: Prisma.DriverTripWhereInput = hasDateFilter
+        ? {
+            OR: [
+              { returnedAt: null },
+              {
+                leftAt: {
+                  ...(parsedStart ? { gte: parsedStart } : {}),
+                  ...(parsedEnd ? { lte: parsedEnd } : {}),
+                },
+              },
+            ],
+          }
+        : {
+            OR: [{ leftAt: { gte: startOfDay } }, { returnedAt: null }],
+          };
+
+      const [allDeliveries, filteredLiveDeliveries, marketNameById, drivers, initialTrips] =
+        await Promise.all([
+          prisma.delivery.findMany({
+            where: baseWhere,
+            include: deliveryInclude,
+            orderBy: { createdAt: 'desc' },
+          }),
+          isFiltered
+            ? prisma.delivery.findMany({
+                where: { status: 'IN_TRANSIT' },
+                include: deliveryInclude,
+              })
+            : Promise.resolve(null),
+          getCachedMarketNameMap(),
+          prisma.user.findMany({
+            where: { role: 'DRIVER' },
+            select: {
+              id: true,
+              name: true,
+              lastLatitude: true,
+              lastLongitude: true,
+              lastLocationAt: true,
+              atBase: true,
+              atMarketId: true,
+            },
+          }),
+          prisma.driverTrip.findMany({
+            where: initialTripsWhere,
+            orderBy: { leftAt: 'asc' },
+            select: tripSelect,
+          }),
+        ]);
 
       const liveDeliveries = filteredLiveDeliveries ?? allDeliveries;
-      const { marketId: selectedMarketId } = marketFilter(req, res);
 
       const deliveries = allDeliveries.filter((d) => {
         if (selectedMarketId && d.marketId !== selectedMarketId) return false;
@@ -142,27 +186,20 @@ export class AdminController {
         return true;
       });
 
-      const marketNameById = new Map(marketRows.map((m) => [m.id, m.name]));
       const tripIds = [...new Set(deliveries.map((d) => d.tripId).filter((t): t is string => !!t))];
+      const loadedTripIds = new Set(initialTrips.map((t) => t.id));
+      const missingTripIds = tripIds.filter((id) => !loadedTripIds.has(id));
 
-      const trips = await prisma.driverTrip.findMany({
-        where: isFiltered
-          ? {
-              OR: [...(tripIds.length > 0 ? [{ id: { in: tripIds } }] : []), { returnedAt: null }],
-            }
-          : {
-              OR: [{ leftAt: { gte: startOfDay } }, { returnedAt: null }, { id: { in: tripIds } }],
-            },
-        orderBy: { leftAt: 'asc' },
-        select: {
-          id: true,
-          driverId: true,
-          leftAt: true,
-          returnedAt: true,
-          estimated: true,
-          marketId: true,
-        },
-      });
+      let trips = initialTrips;
+      if (missingTripIds.length > 0) {
+        const extraTrips = await prisma.driverTrip.findMany({
+          where: { id: { in: missingTripIds } },
+          select: tripSelect,
+        });
+        trips = [...initialTrips, ...extraTrips].sort(
+          (a, b) => a.leftAt.getTime() - b.leftAt.getTime(),
+        );
+      }
 
       const active = deliveries.filter((d) => d.status !== 'CANCELED');
       const canceled = deliveries.length - active.length;
