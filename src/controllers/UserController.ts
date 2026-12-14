@@ -1,13 +1,14 @@
 import { Request, Response } from 'express';
-import { Role } from '@prisma/client';
+import { Prisma, Role } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { prisma } from '../lib/prisma';
 import { parseCoords, parseEventDate, toNumber } from '../utils/location';
 import { processDriverPosition } from '../utils/baseTrips';
-import { getAuth, JWT_SECRET } from '../middlewares/auth';
+import { getAuth, invalidateAuthCache, JWT_SECRET } from '../middlewares/auth';
+import { invalidateDashboardOnTrack, invalidateOperationalCache } from '../utils/operationalCache';
 
-// const prisma = new PrismaClient();
+const USERS_CACHE_TTL_MS = 60 * 1000;
 
 const userSelect = {
   id: true,
@@ -19,7 +20,22 @@ const userSelect = {
   market: { select: { id: true, name: true, active: true } },
 };
 
-// CAIXA precisa de um mercado ativo; os outros cargos não têm mercado.
+const queryUsers = (where: Prisma.UserWhereInput) =>
+  prisma.user.findMany({
+    relationLoadStrategy: 'join',
+    where,
+    select: userSelect,
+    orderBy: { createdAt: 'asc' },
+  });
+
+type CachedUserRow = Awaited<ReturnType<typeof queryUsers>>[number];
+
+const usersCache = new Map<string, { data: CachedUserRow[]; expiresAt: number }>();
+
+export function invalidateUsersCache() {
+  usersCache.clear();
+}
+
 async function resolveMarketForRole(
   role: Role,
   marketId: unknown,
@@ -36,7 +52,6 @@ async function resolveMarketForRole(
   return { marketId: market.id };
 }
 
-// Traduz o cargo vindo do frontend (em português) para o Enum do banco (em inglês)
 const getPrismaRole = (roleString?: string): Role => {
   if (roleString === 'ADMIN') return Role.ADMIN;
   if (roleString === 'CAIXA' || roleString === 'CASHIER') return Role.CASHIER;
@@ -52,12 +67,15 @@ export class UserController {
         return res.status(400).json({ error: 'Nome, e-mail e senha são obrigatórios.' });
       }
 
-      const userExists = await prisma.user.findUnique({ where: { email } });
+      const userExists = await prisma.user.findUnique({
+        where: { email },
+        select: { id: true },
+      });
       if (userExists) {
         return res.status(400).json({ error: 'Este e-mail já está em uso.' });
       }
 
-      const prismaRole = getPrismaRole(role); // Aplica a tradução para o Enum do Prisma
+      const prismaRole = getPrismaRole(role);
       const market = await resolveMarketForRole(prismaRole, req.body.marketId);
       if ('error' in market) return res.status(400).json({ error: market.error });
 
@@ -71,10 +89,11 @@ export class UserController {
           role: prismaRole,
           marketId: market.marketId,
         },
+        select: userSelect,
       });
 
-      const { password: _, ...userWithoutPassword } = newUser;
-      return res.status(201).json(userWithoutPassword);
+      invalidateUsersCache();
+      return res.status(201).json(newUser);
     } catch (error) {
       console.error(error);
       return res.status(500).json({ error: 'Erro interno do servidor ao criar novo usuario.' });
@@ -84,18 +103,33 @@ export class UserController {
   async list(req: Request, res: Response) {
     try {
       const auth = getAuth(res);
-      const where: { role?: Role; OR?: Array<{ marketId: string | null }> } = {};
+      const where: Prisma.UserWhereInput = {};
+      let cacheKey = 'CASHIER_DRIVERS';
+
       if (auth.role === 'CASHIER') {
         where.role = Role.DRIVER;
       } else {
-        const marketId = typeof req.query.marketId === 'string' ? req.query.marketId : '';
-        if (marketId && marketId !== 'ALL') where.OR = [{ marketId }, { marketId: null }];
+        const marketId = typeof req.query.marketId === 'string' ? req.query.marketId.trim() : '';
+        if (marketId && marketId !== 'ALL') {
+          where.OR = [{ marketId }, { marketId: null }];
+          cacheKey = `ADMIN_${marketId}`;
+        } else {
+          cacheKey = 'ADMIN_ALL';
+        }
       }
-      const users = await prisma.user.findMany({
-        where,
-        select: userSelect,
-        orderBy: { createdAt: 'asc' },
+
+      const now = Date.now();
+      const cached = usersCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        return res.json(cached.data);
+      }
+
+      const users = await queryUsers(where);
+      usersCache.set(cacheKey, {
+        data: users,
+        expiresAt: now + USERS_CACHE_TTL_MS,
       });
+
       return res.json(users);
     } catch (error) {
       console.error(error);
@@ -110,7 +144,11 @@ export class UserController {
       if (auth.role !== 'ADMIN' && auth.id !== id) {
         return res.status(403).json({ error: 'Você não tem permissão para esta ação.' });
       }
-      const user = await prisma.user.findUnique({ where: { id }, select: userSelect });
+      const user = await prisma.user.findUnique({
+        relationLoadStrategy: 'join',
+        where: { id },
+        select: userSelect,
+      });
 
       if (!user) return res.status(404).json({ error: 'Usuario não encontrado.' });
       return res.json(user);
@@ -160,10 +198,12 @@ export class UserController {
       const updatedUser = await prisma.user.update({
         where: { id },
         data: dataToUpdate,
+        select: userSelect,
       });
 
-      const { password: _, ...userWithoutPassword } = updatedUser;
-      return res.json(userWithoutPassword);
+      invalidateUsersCache();
+      invalidateAuthCache(id);
+      return res.json(updatedUser);
     } catch (error) {
       console.error(error);
       return res.status(500).json({ error: 'Erro ao atualizar usuario.' });
@@ -178,6 +218,8 @@ export class UserController {
       }
       await prisma.user.delete({ where: { id } });
 
+      invalidateUsersCache();
+      invalidateAuthCache(id);
       return res.status(204).send();
     } catch (error) {
       console.error(error);
@@ -196,27 +238,22 @@ export class UserController {
 
       const lastLocationAt = parseEventDate(req.body.recordedAt);
 
-      const current = await prisma.user.findUnique({
-        where: { id },
-        select: { lastLocationAt: true },
-      });
-
-      if (
-        !current?.lastLocationAt ||
-        lastLocationAt.getTime() >= current.lastLocationAt.getTime()
-      ) {
-        await prisma.user.update({
-          where: { id },
+      await Promise.all([
+        prisma.user.updateMany({
+          where: {
+            id,
+            OR: [{ lastLocationAt: null }, { lastLocationAt: { lte: lastLocationAt } }],
+          },
           data: {
             lastLatitude: coords.latitude,
             lastLongitude: coords.longitude,
             lastLocationAt,
           },
-        });
-      }
+        }),
+        processDriverPosition(id, coords, lastLocationAt, toNumber(req.body.accuracy)),
+      ]);
 
-      await processDriverPosition(id, coords, lastLocationAt, toNumber(req.body.accuracy));
-
+      invalidateDashboardOnTrack();
       return res.status(204).send();
     } catch (error) {
       console.error(error);
@@ -238,6 +275,7 @@ export class UserController {
         });
       }
       await prisma.user.update({ where: { id }, data: { atBase: true, atBaseSince: arrivedAt } });
+      invalidateOperationalCache();
       return res.status(201).json({ message: 'Retorno à base registrado com sucesso.' });
     } catch (error) {
       console.error(error);
@@ -254,6 +292,7 @@ export class UserController {
           lastLocationAt: new Date(0),
         },
       });
+      invalidateOperationalCache();
       return res.status(204).send();
     } catch (error) {
       console.error(error);
@@ -272,6 +311,7 @@ export class UserController {
       const cleanEmail = email.trim().toLowerCase();
 
       const user = await prisma.user.findFirst({
+        relationLoadStrategy: 'join',
         where: {
           email: {
             equals: cleanEmail,
