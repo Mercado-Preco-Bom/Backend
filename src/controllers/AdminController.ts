@@ -36,6 +36,8 @@ const deliveryInclude = {
       id: true,
       action: true,
       reason: true,
+      latitude: true,
+      longitude: true,
       createdAt: true,
       driver: { select: { id: true, name: true } },
     },
