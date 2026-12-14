@@ -3,12 +3,30 @@ import { OrderOrigin, Prisma } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { marketFilter } from '../middlewares/auth';
 import { getCachedMarketNameMap } from './MarketController';
+import { getCachedDashboard, setCachedDashboard } from '../utils/operationalCache';
 
 const marketSelect = { select: { id: true, name: true } };
 const vehicleSelect = { select: { id: true, name: true, plate: true } };
+const customerSelect = {
+  select: {
+    id: true,
+    name: true,
+    phone: true,
+    street: true,
+    number: true,
+    neighborhood: true,
+    reference: true,
+    createdAt: true,
+    isRural: true,
+    latitude: true,
+    longitude: true,
+    locationUpdatedAt: true,
+    marketId: true,
+  },
+};
 
 const deliveryInclude = {
-  customer: true,
+  customer: customerSelect,
   market: marketSelect,
   driver: { select: { id: true, name: true, email: true, role: true } },
   vehicle: vehicleSelect,
@@ -84,6 +102,21 @@ export class AdminController {
         typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
       const { marketId: selectedMarketId } = marketFilter(req, res);
 
+      const cacheKey = JSON.stringify({
+        marketId: selectedMarketId ?? 'ALL',
+        startDate: parsedStart?.toISOString() ?? '',
+        endDate: parsedEnd?.toISOString() ?? '',
+        driverId: driverParam,
+        status: statusParam,
+        origin: originFilter ?? 'ALL',
+        search: searchParam,
+      });
+
+      const cached = getCachedDashboard<Record<string, unknown>>(cacheKey);
+      if (cached) {
+        return res.json(cached);
+      }
+
       const isFiltered =
         hasDateFilter ||
         driverParam !== 'ALL' ||
@@ -133,12 +166,14 @@ export class AdminController {
       const [allDeliveries, filteredLiveDeliveries, marketNameById, drivers, initialTrips] =
         await Promise.all([
           prisma.delivery.findMany({
+            relationLoadStrategy: 'join',
             where: baseWhere,
             include: deliveryInclude,
             orderBy: { createdAt: 'desc' },
           }),
           isFiltered
             ? prisma.delivery.findMany({
+                relationLoadStrategy: 'join',
                 where: { status: 'IN_TRANSIT' },
                 include: deliveryInclude,
               })
@@ -232,7 +267,7 @@ export class AdminController {
 
       const now = Date.now();
 
-      return res.json({
+      const payload = {
         metrics: {
           totalToday,
           completed,
@@ -298,7 +333,10 @@ export class AdminController {
         }),
         history: deliveries,
         trips,
-      });
+      };
+
+      setCachedDashboard(cacheKey, payload);
+      return res.json(payload);
     } catch (error) {
       console.error('Erro no AdminController:', error);
       return res.status(500).json({ error: 'Erro ao carregar dados do dashboard.' });
@@ -325,6 +363,7 @@ export class AdminController {
       const originFilter = parseOptionalOrderOrigin(origin);
 
       const history = await prisma.delivery.findMany({
+        relationLoadStrategy: 'join',
         where: {
           createdAt: {
             gte: start,
