@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import userRoutes from './routes/userRoutes';
 import costumerRoutes from './routes/clientRoutes';
 import deliveryRoutes from './routes/deliveryRoutes';
@@ -10,7 +11,15 @@ import vehicleRoutes from './routes/vehicleRoutes';
 
 const app = express();
 
-app.use(cors());
+app.use(
+  cors({
+    origin: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    maxAge: 86400,
+  }),
+);
+app.use(compression());
 app.use(express.json());
 
 app.get('/', (req, res) => {
