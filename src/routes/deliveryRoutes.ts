@@ -1,27 +1,35 @@
 import { Router } from 'express';
 import { DeliveryController } from '../controllers/DeliveryController';
+import { authenticate, requireRole } from '../middlewares/auth';
+import multer from 'multer';
 
 const router = Router();
 const deliveryController = new DeliveryController();
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+});
 
-// Rota para criar entregas
-router.post('/deliveries', deliveryController.create);
-// Rota para puxar as entregas
-router.get('/deliveries', deliveryController.list);
-// Rota para iniciar a entrega, o ID é passado pela URL
+const staff = [authenticate, requireRole('ADMIN', 'CASHIER')];
+const anyone = [authenticate, requireRole('ADMIN', 'CASHIER', 'DRIVER')];
+
+router.post('/deliveries', ...staff, deliveryController.create);
+router.get('/deliveries', ...anyone, deliveryController.list);
+
 router.put('/deliveries/:id/start', deliveryController.start);
-//Rota para finalizar a entrega
 router.put('/deliveries/:id/finish', deliveryController.finish);
-// Cancelar a entrega (caixa)
-router.put('/deliveries/:id/cancel', deliveryController.cancel);
-// Motorista envia os pontos de GPS do trajeto (enquanto em rota)
+router.post('/deliveries/:id/postpone', upload.single('photo'), deliveryController.postpone);
 router.post('/deliveries/:id/track', deliveryController.track);
-// Linha do tempo completa da entrega para o admin (atribuição, início, fim e trajeto)
-router.get('/deliveries/:id/tracking', deliveryController.tracking);
-//Rota para Buscar as entregas por ID
-router.get('/deliveries/:id', deliveryController.getById);
-//Atualizar uma rota em especifico
-router.put('/deliveries/:id', deliveryController.update);
-// Deletar Entregas
-router.delete('/deliveries/:id', deliveryController.delete);
+
+router.put('/deliveries/:id/cancel', ...staff, deliveryController.cancel);
+router.get(
+  '/deliveries/:id/tracking',
+  authenticate,
+  requireRole('ADMIN'),
+  deliveryController.tracking,
+);
+router.get('/deliveries/:id', ...anyone, deliveryController.getById);
+router.put('/deliveries/:id', ...staff, deliveryController.update);
+router.delete('/deliveries/:id', ...staff, deliveryController.delete);
+
 export default router;

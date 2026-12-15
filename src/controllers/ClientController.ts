@@ -1,9 +1,69 @@
 import { Request, Response } from 'express';
-import { PrismaClient } from '@prisma/client';
-
+import { prisma } from '../lib/prisma';
 import { parseCoords, parseEventDate } from '../utils/location';
+import { canAccessMarket, getAuth, marketFilter } from '../middlewares/auth';
+import { invalidateOperationalCache } from '../utils/operationalCache';
 
-const prisma = new PrismaClient();
+const CUSTOMERS_CACHE_TTL_MS = 60 * 1000;
+
+const marketSelect = { select: { id: true, name: true } };
+
+const customerSelect = {
+  id: true,
+  name: true,
+  phone: true,
+  street: true,
+  number: true,
+  neighborhood: true,
+  reference: true,
+  createdAt: true,
+  isRural: true,
+  latitude: true,
+  longitude: true,
+  locationUpdatedAt: true,
+  marketId: true,
+  market: marketSelect,
+};
+
+const queryCustomers = (marketId?: string) =>
+  prisma.customer.findMany({
+    relationLoadStrategy: 'join',
+    where: marketId ? { marketId } : {},
+    select: customerSelect,
+    orderBy: { name: 'asc' },
+  });
+
+type CachedCustomerRow = Awaited<ReturnType<typeof queryCustomers>>[number];
+
+const customersCache = new Map<string, { data: CachedCustomerRow[]; expiresAt: number }>();
+
+export function invalidateCustomersCache() {
+  customersCache.clear();
+}
+
+async function resolveCreateMarketId(
+  res: Response,
+  bodyMarketId: unknown,
+): Promise<{ marketId: string } | { error: string }> {
+  const auth = getAuth(res);
+  if (auth.role === 'CASHIER') return { marketId: auth.marketId as string };
+
+  const requested = typeof bodyMarketId === 'string' ? bodyMarketId.trim() : '';
+  if (requested) {
+    const market = await prisma.market.findUnique({
+      where: { id: requested },
+      select: { id: true },
+    });
+    return market ? { marketId: market.id } : { error: 'Mercado não encontrado.' };
+  }
+  const active = await prisma.market.findMany({
+    where: { active: true },
+    select: { id: true },
+    take: 2,
+  });
+  if (active.length === 1) return { marketId: active[0].id };
+  return { error: 'Escolha o mercado do cliente.' };
+}
 
 const clean = (value: unknown): string | null => {
   const text = typeof value === 'string' ? value.trim() : '';
@@ -11,7 +71,6 @@ const clean = (value: unknown): string | null => {
 };
 
 export class CustomerController {
-  // POST - Criar novo cliente (PDV)
   async create(req: Request, res: Response) {
     try {
       const { name, phone, street, number, neighborhood, reference } = req.body;
@@ -24,13 +83,16 @@ export class CustomerController {
       if (!neighborhood || !String(neighborhood).trim()) {
         return res.status(400).json({ error: 'Informe o bairro / localidade.' });
       }
-      // Sítio não precisa de rua e número; cliente da cidade precisa
       if (!isRural && (!clean(street) || !clean(number))) {
         return res.status(400).json({ error: 'Informe a rua e o número (ou marque como sítio).' });
       }
 
+      const market = await resolveCreateMarketId(res, req.body.marketId);
+      if ('error' in market) return res.status(400).json({ error: market.error });
+
       const newCustomer = await prisma.customer.create({
         data: {
+          marketId: market.marketId,
           name,
           phone,
           street: clean(street),
@@ -40,8 +102,10 @@ export class CustomerController {
           isRural,
           ...(coords ? { ...coords, locationUpdatedAt: new Date() } : {}),
         },
+        select: customerSelect,
       });
 
+      invalidateCustomersCache();
       return res.status(201).json(newCustomer);
     } catch (error) {
       console.error(error);
@@ -49,10 +113,23 @@ export class CustomerController {
     }
   }
 
-  // GET - Listar todos os Clientes
   async list(req: Request, res: Response) {
     try {
-      const customers = await prisma.customer.findMany();
+      const { marketId } = marketFilter(req, res);
+      const cacheKey = marketId ?? 'ALL';
+      const now = Date.now();
+      const cached = customersCache.get(cacheKey);
+
+      if (cached && cached.expiresAt > now) {
+        return res.json(cached.data);
+      }
+
+      const customers = await queryCustomers(marketId);
+      customersCache.set(cacheKey, {
+        data: customers,
+        expiresAt: now + CUSTOMERS_CACHE_TTL_MS,
+      });
+
       return res.json(customers);
     } catch (error) {
       console.error(error);
@@ -60,13 +137,18 @@ export class CustomerController {
     }
   }
 
-  // GET - Listar cliente por ID
   async getById(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const customer = await prisma.customer.findUnique({ where: { id } });
+      const customer = await prisma.customer.findUnique({
+        relationLoadStrategy: 'join',
+        where: { id },
+        select: customerSelect,
+      });
 
-      if (!customer) return res.status(404).json({ error: 'Cliente não encontrado.' });
+      if (!customer || !canAccessMarket(res, customer.marketId)) {
+        return res.status(404).json({ error: 'Cliente não encontrado.' });
+      }
       return res.json(customer);
     } catch (error) {
       console.error(error);
@@ -74,7 +156,6 @@ export class CustomerController {
     }
   }
 
-  // PUT - Atualizar Cliente
   async update(req: Request, res: Response) {
     try {
       const { id } = req.params;
@@ -83,6 +164,14 @@ export class CustomerController {
         req.body.isRural === undefined
           ? undefined
           : req.body.isRural === true || req.body.isRural === 'true';
+
+      const existing = await prisma.customer.findUnique({
+        where: { id },
+        select: { marketId: true },
+      });
+      if (!existing || !canAccessMarket(res, existing.marketId)) {
+        return res.status(404).json({ error: 'Cliente não encontrado.' });
+      }
 
       const updatedCustomer = await prisma.customer.update({
         where: { id },
@@ -95,8 +184,11 @@ export class CustomerController {
           reference,
           isRural,
         },
+        select: customerSelect,
       });
 
+      invalidateCustomersCache();
+      invalidateOperationalCache();
       return res.json(updatedCustomer);
     } catch (error) {
       console.error(error);
@@ -104,7 +196,6 @@ export class CustomerController {
     }
   }
 
-  // PUT - O motorista marca (ou troca) a localização exata do cliente, estando no local
   async setLocation(req: Request, res: Response) {
     try {
       const { id } = req.params;
@@ -114,7 +205,11 @@ export class CustomerController {
       const updated = await prisma.customer.update({
         where: { id },
         data: { ...coords, locationUpdatedAt: parseEventDate(req.body.recordedAt) },
+        select: customerSelect,
       });
+
+      invalidateCustomersCache();
+      invalidateOperationalCache();
       return res.json(updated);
     } catch (error) {
       console.error(error);
@@ -122,12 +217,19 @@ export class CustomerController {
     }
   }
 
-  // DELETE - Deletar Cliente
   async delete(req: Request, res: Response) {
     try {
       const { id } = req.params;
+      const existing = await prisma.customer.findUnique({
+        where: { id },
+        select: { marketId: true },
+      });
+      if (!existing || !canAccessMarket(res, existing.marketId)) {
+        return res.status(404).json({ error: 'Cliente não encontrado.' });
+      }
       await prisma.customer.delete({ where: { id } });
 
+      invalidateCustomersCache();
       return res.status(204).send();
     } catch (error) {
       console.error(error);
