@@ -8,6 +8,7 @@ import adminRoutes from './routes/adminRoutes';
 import marketRoutes from './routes/marketRoutes';
 import { ensureDefaultMarket } from './utils/bootstrap';
 import vehicleRoutes from './routes/vehicleRoutes';
+import taskRoutes from './routes/taskRoutes';
 
 const app = express();
 
@@ -36,6 +37,7 @@ app.use('/api', deliveryRoutes);
 app.use('/api', adminRoutes);
 app.use('/api', marketRoutes);
 app.use('/api', vehicleRoutes);
+app.use('/api', taskRoutes);
 
 const PORT = Number(process.env.PORT) || 3333;
 
