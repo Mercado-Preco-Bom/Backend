@@ -34,6 +34,7 @@ model Market {
   users      User[]
   customers  Customer[]
   deliveries Delivery[]
+  driverTasks DriverTask[]
 }
 
 model Vehicle {
@@ -44,6 +45,7 @@ model Vehicle {
   createdAt DateTime @default(now())
 
   deliveries Delivery[]
+  driverTasks DriverTask[]
 
   @@index([active])
 }
@@ -72,6 +74,7 @@ model User {
 
   baseReturns DriverBaseReturn[]
   trips       DriverTrip[]
+  driverTasks DriverTask[]
 
   @@index([marketId])
   @@index([role])
@@ -215,4 +218,28 @@ model DeliveryTrackPoint {
   recordedAt DateTime
 
   @@index([deliveryId, recordedAt])
+}
+
+model DriverTask {
+  id           String    @id @default(uuid())
+  title        String
+  description  String?
+  location     String?
+  status       String    @default("PENDING")
+  marketId     String?
+  driverId     String?
+  vehicleId    String?
+  createdAt    DateTime  @default(now())
+  startedAt    DateTime?
+  finishedAt   DateTime?
+  canceledAt   DateTime?
+  cancelReason String?
+
+  market  Market?  @relation(fields: [marketId], references: [id], onDelete: SetNull)
+  driver  User?    @relation(fields: [driverId], references: [id], onDelete: SetNull)
+  vehicle Vehicle? @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+
+  @@index([marketId, createdAt])
+  @@index([driverId, status])
+  @@index([status, createdAt])
 }
