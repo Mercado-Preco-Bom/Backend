@@ -93,12 +93,12 @@ export class CustomerController {
       const newCustomer = await prisma.customer.create({
         data: {
           marketId: market.marketId,
-          name,
-          phone,
+          name: String(name).trim(),
+          phone: clean(phone),
           street: clean(street),
           number: clean(number),
-          neighborhood,
-          reference,
+          neighborhood: String(neighborhood).trim(),
+          reference: clean(reference),
           isRural,
           ...(coords ? { ...coords, locationUpdatedAt: new Date() } : {}),
         },
@@ -167,22 +167,59 @@ export class CustomerController {
 
       const existing = await prisma.customer.findUnique({
         where: { id },
-        select: { marketId: true },
+        select: {
+          marketId: true,
+          isRural: true,
+          street: true,
+          number: true,
+        },
       });
       if (!existing || !canAccessMarket(res, existing.marketId)) {
         return res.status(404).json({ error: 'Cliente não encontrado.' });
       }
 
+      if (name !== undefined && !String(name).trim()) {
+        return res.status(400).json({ error: 'Informe o nome do cliente.' });
+      }
+      if (neighborhood !== undefined && !String(neighborhood).trim()) {
+        return res.status(400).json({ error: 'Informe o bairro / localidade.' });
+      }
+
+      const finalIsRural = isRural ?? existing.isRural;
+      const finalStreet = street === undefined ? existing.street : clean(street);
+      const finalNumber = number === undefined ? existing.number : clean(number);
+
+      if (!finalIsRural && (!finalStreet || !finalNumber)) {
+        return res.status(400).json({ error: 'Informe a rua e o número (ou marque como sítio).' });
+      }
+
+      const auth = getAuth(res);
+      let nextMarketId: string | undefined;
+      if (auth.role === 'ADMIN' && typeof req.body.marketId === 'string') {
+        const requestedMarketId = req.body.marketId.trim();
+        if (requestedMarketId) {
+          const market = await prisma.market.findUnique({
+            where: { id: requestedMarketId },
+            select: { id: true },
+          });
+          if (!market) {
+            return res.status(400).json({ error: 'Mercado não encontrado.' });
+          }
+          nextMarketId = market.id;
+        }
+      }
+
       const updatedCustomer = await prisma.customer.update({
         where: { id },
         data: {
-          name,
-          phone,
+          name: name === undefined ? undefined : String(name).trim(),
+          phone: phone === undefined ? undefined : clean(phone),
           street: street === undefined ? undefined : clean(street),
           number: number === undefined ? undefined : clean(number),
-          neighborhood,
-          reference,
+          neighborhood: neighborhood === undefined ? undefined : String(neighborhood).trim(),
+          reference: reference === undefined ? undefined : clean(reference),
           isRural,
+          ...(nextMarketId ? { marketId: nextMarketId } : {}),
         },
         select: customerSelect,
       });
