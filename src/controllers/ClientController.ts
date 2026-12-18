@@ -236,8 +236,36 @@ export class CustomerController {
   async setLocation(req: Request, res: Response) {
     try {
       const { id } = req.params;
+      const auth = getAuth(res);
       const coords = parseCoords(req.body.latitude, req.body.longitude);
       if (!coords) return res.status(400).json({ error: 'Latitude/longitude inválidas.' });
+
+      const existing = await prisma.customer.findUnique({
+        where: { id },
+        select: { id: true, marketId: true },
+      });
+      if (!existing) {
+        return res.status(404).json({ error: 'Cliente não encontrado.' });
+      }
+
+      if (auth.role === 'CASHIER' && !canAccessMarket(res, existing.marketId)) {
+        return res.status(404).json({ error: 'Cliente não encontrado.' });
+      }
+
+      if (auth.role === 'DRIVER') {
+        const relatedDelivery = await prisma.delivery.findFirst({
+          where: {
+            customerId: id,
+            OR: [{ driverId: auth.id }, { attempts: { some: { driverId: auth.id } } }],
+          },
+          select: { id: true },
+        });
+        if (!relatedDelivery) {
+          return res.status(403).json({
+            error: 'Você não tem permissão para atualizar a localização deste cliente.',
+          });
+        }
+      }
 
       const updated = await prisma.customer.update({
         where: { id },

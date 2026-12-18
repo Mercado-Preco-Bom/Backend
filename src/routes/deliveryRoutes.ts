@@ -16,10 +16,15 @@ const anyone = [authenticate, requireRole('ADMIN', 'CASHIER', 'DRIVER')];
 router.post('/deliveries', ...staff, deliveryController.create);
 router.get('/deliveries', ...anyone, deliveryController.list);
 
-router.put('/deliveries/:id/start', deliveryController.start);
-router.put('/deliveries/:id/finish', deliveryController.finish);
-router.post('/deliveries/:id/postpone', upload.single('photo'), deliveryController.postpone);
-router.post('/deliveries/:id/track', deliveryController.track);
+router.put('/deliveries/:id/start', ...anyone, deliveryController.start);
+router.put('/deliveries/:id/finish', ...anyone, deliveryController.finish);
+router.post(
+  '/deliveries/:id/postpone',
+  ...anyone,
+  upload.single('photo'),
+  deliveryController.postpone,
+);
+router.post('/deliveries/:id/track', ...anyone, deliveryController.track);
 
 router.put('/deliveries/:id/cancel', ...staff, deliveryController.cancel);
 router.get(

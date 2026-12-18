@@ -289,7 +289,8 @@ export class DeliveryController {
   async start(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const { driverId } = req.body;
+      const auth = getAuth(res);
+      const bodyDriverId = parseOptionalId(req.body?.driverId);
       const coords = parseCoords(req.body.latitude, req.body.longitude);
       const startedAt = parseEventDate(req.body.occurredAt);
 
@@ -302,7 +303,20 @@ export class DeliveryController {
         return res.status(404).json({ error: 'Entrega não encontrada.' });
       }
 
-      if (delivery.driverId && driverId && delivery.driverId !== driverId) {
+      if (auth.role === 'CASHIER' && !canAccessMarket(res, delivery.marketId)) {
+        return res.status(404).json({ error: 'Entrega não encontrada.' });
+      }
+
+      if (auth.role === 'DRIVER' && delivery.driverId && delivery.driverId !== auth.id) {
+        return res.status(403).json({ error: 'Esta entrega pertence a outro motorista.' });
+      }
+
+      if (
+        auth.role !== 'DRIVER' &&
+        delivery.driverId &&
+        bodyDriverId &&
+        delivery.driverId !== bodyDriverId
+      ) {
         return res.status(403).json({ error: 'Esta entrega pertence a outro motorista.' });
       }
 
@@ -322,7 +336,8 @@ export class DeliveryController {
         });
       }
 
-      const effectiveDriverId = delivery.driverId ?? driverId ?? null;
+      const actorDriverId = auth.role === 'DRIVER' ? auth.id : bodyDriverId;
+      const effectiveDriverId = delivery.driverId ?? actorDriverId ?? null;
       const [driverRow, resolvedTripId] = await Promise.all([
         !delivery.driver?.name && effectiveDriverId
           ? prisma.user.findUnique({
@@ -408,8 +423,9 @@ export class DeliveryController {
   async finish(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const { driverId } = req.body;
-      const coords = parseCoords(req.body.latitude, req.body.longitude);
+      const auth = getAuth(res);
+      const bodyDriverId = parseOptionalId(req.body?.driverId);
+      let coords = parseCoords(req.body.latitude, req.body.longitude);
 
       const delivery = await prisma.delivery.findUnique({
         relationLoadStrategy: 'join',
@@ -420,7 +436,20 @@ export class DeliveryController {
         return res.status(404).json({ error: 'Entrega não encontrada.' });
       }
 
-      if (delivery.driverId && driverId && delivery.driverId !== driverId) {
+      if (auth.role === 'CASHIER' && !canAccessMarket(res, delivery.marketId)) {
+        return res.status(404).json({ error: 'Entrega não encontrada.' });
+      }
+
+      if (auth.role === 'DRIVER' && delivery.driverId && delivery.driverId !== auth.id) {
+        return res.status(403).json({ error: 'Esta entrega pertence a outro motorista.' });
+      }
+
+      if (
+        auth.role !== 'DRIVER' &&
+        delivery.driverId &&
+        bodyDriverId &&
+        delivery.driverId !== bodyDriverId
+      ) {
         return res.status(403).json({ error: 'Esta entrega pertence a outro motorista.' });
       }
 
@@ -444,6 +473,23 @@ export class DeliveryController {
       let finishedAt = parseEventDate(req.body.occurredAt);
       if (finishedAt.getTime() < delivery.startedAt.getTime()) {
         finishedAt = delivery.startedAt;
+      }
+
+      if (!coords) {
+        const lastTrackPoint = await prisma.deliveryTrackPoint.findFirst({
+          where: {
+            deliveryId: id,
+            recordedAt: { gte: delivery.startedAt },
+          },
+          orderBy: { recordedAt: 'desc' },
+          select: { latitude: true, longitude: true },
+        });
+        if (lastTrackPoint) {
+          coords = {
+            latitude: lastTrackPoint.latitude,
+            longitude: lastTrackPoint.longitude,
+          };
+        }
       }
 
       const updated = await prisma.delivery.update({
@@ -492,7 +538,8 @@ export class DeliveryController {
   async postpone(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const driverId = parseOptionalId(req.body?.driverId);
+      const auth = getAuth(res);
+      const bodyDriverId = parseOptionalId(req.body?.driverId);
       const rawReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
 
       if (rawReason.length < MIN_POSTPONE_REASON_LENGTH) {
@@ -519,7 +566,20 @@ export class DeliveryController {
         return res.status(404).json({ error: 'Entrega não encontrada.' });
       }
 
-      if (delivery.driverId && driverId && delivery.driverId !== driverId) {
+      if (auth.role === 'CASHIER' && !canAccessMarket(res, delivery.marketId)) {
+        return res.status(404).json({ error: 'Entrega não encontrada.' });
+      }
+
+      if (auth.role === 'DRIVER' && delivery.driverId && delivery.driverId !== auth.id) {
+        return res.status(403).json({ error: 'Esta entrega pertence a outro motorista.' });
+      }
+
+      if (
+        auth.role !== 'DRIVER' &&
+        delivery.driverId &&
+        bodyDriverId &&
+        delivery.driverId !== bodyDriverId
+      ) {
         return res.status(403).json({ error: 'Esta entrega pertence a outro motorista.' });
       }
 
@@ -533,7 +593,8 @@ export class DeliveryController {
 
       const occurredAt = parseEventDate(req.body.occurredAt);
       const reason = rawReason.slice(0, 300);
-      const effectiveDriverId = delivery.driverId ?? driverId ?? null;
+      const actorDriverId = auth.role === 'DRIVER' ? auth.id : bodyDriverId;
+      const effectiveDriverId = delivery.driverId ?? actorDriverId ?? null;
       const photoUrl = await uploadDeliveryProof(id, req.file);
 
       const updated = await prisma.delivery.update({
@@ -585,7 +646,10 @@ export class DeliveryController {
   async track(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const { points, driverId: reportedDriverId } = req.body;
+      const auth = getAuth(res);
+      const { points } = req.body;
+      const reportedDriverId =
+        auth.role === 'DRIVER' ? auth.id : parseOptionalId(req.body?.driverId);
 
       if (!Array.isArray(points)) {
         return res.status(400).json({ error: 'Envie a lista "points".' });
@@ -593,9 +657,13 @@ export class DeliveryController {
 
       const delivery = await prisma.delivery.findUnique({
         where: { id },
-        select: { status: true, driverId: true },
+        select: { status: true, driverId: true, marketId: true },
       });
       if (!delivery) {
+        return res.status(404).json({ error: 'Entrega não encontrada.' });
+      }
+
+      if (auth.role === 'CASHIER' && !canAccessMarket(res, delivery.marketId)) {
         return res.status(404).json({ error: 'Entrega não encontrada.' });
       }
 
@@ -720,6 +788,7 @@ export class DeliveryController {
   async getById(req: Request, res: Response) {
     try {
       const { id } = req.params;
+      const auth = getAuth(res);
       const delivery = await prisma.delivery.findUnique({
         relationLoadStrategy: 'join',
         where: { id },
@@ -727,8 +796,11 @@ export class DeliveryController {
       });
 
       if (!delivery) return res.status(404).json({ error: 'Delivery não encontrada.' });
-      if (getAuth(res).role === 'CASHIER' && !canAccessMarket(res, delivery.marketId)) {
+      if (auth.role === 'CASHIER' && !canAccessMarket(res, delivery.marketId)) {
         return res.status(404).json({ error: 'Delivery não encontrada.' });
+      }
+      if (auth.role === 'DRIVER' && delivery.driverId !== auth.id) {
+        return res.status(403).json({ error: 'Esta entrega pertence a outro motorista.' });
       }
       return res.json({
         ...delivery,

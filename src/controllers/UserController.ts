@@ -230,6 +230,11 @@ export class UserController {
   async updateLocation(req: Request, res: Response) {
     try {
       const { id } = req.params;
+      const auth = getAuth(res);
+      if (auth.role !== 'ADMIN' && auth.id !== id) {
+        return res.status(403).json({ error: 'Você não tem permissão para esta ação.' });
+      }
+
       const coords = parseCoords(req.body.latitude, req.body.longitude);
 
       if (!coords) {
@@ -264,6 +269,11 @@ export class UserController {
   async arrivedAtBase(req: Request, res: Response) {
     try {
       const { id } = req.params;
+      const auth = getAuth(res);
+      if (auth.role !== 'ADMIN' && auth.id !== id) {
+        return res.status(403).json({ error: 'Você não tem permissão para esta ação.' });
+      }
+
       const arrivedAt = parseEventDate(req.body.arrivedAt);
       const open = await prisma.driverTrip.findFirst({ where: { driverId: id, returnedAt: null } });
       if (open) {
@@ -286,6 +296,11 @@ export class UserController {
   async disconnectDriver(req: Request, res: Response) {
     try {
       const { id } = req.params;
+      const auth = getAuth(res);
+      if (auth.role !== 'ADMIN' && auth.id !== id) {
+        return res.status(403).json({ error: 'Você não tem permissão para esta ação.' });
+      }
+
       await prisma.user.update({
         where: { id },
         data: {
