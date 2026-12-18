@@ -10,6 +10,7 @@ const taskSelect = {
   title: true,
   description: true,
   location: true,
+  priority: true,
   status: true,
   marketId: true,
   driverId: true,
@@ -29,7 +30,7 @@ const queryTasks = (where: Prisma.DriverTaskWhereInput) =>
     relationLoadStrategy: 'join',
     where,
     select: taskSelect,
-    orderBy: { createdAt: 'asc' },
+    orderBy: [{ priority: 'desc' }, { createdAt: 'asc' }],
   });
 
 type CachedTaskRow = Awaited<ReturnType<typeof queryTasks>>[number];
@@ -44,6 +45,8 @@ const clean = (value: unknown): string | null => {
   const text = typeof value === 'string' ? value.trim() : '';
   return text === '' ? null : text;
 };
+
+const parsePriority = (value: unknown): boolean => value === true || value === 'true';
 
 async function resolveCreateMarketId(
   res: Response,
@@ -77,6 +80,7 @@ export class TaskController {
       const location = clean(req.body.location);
       const driverId = clean(req.body.driverId);
       const vehicleId = clean(req.body.vehicleId);
+      const priority = parsePriority(req.body.priority);
 
       if (!title) {
         return res.status(400).json({ error: 'Informe o título da tarefa.' });
@@ -110,6 +114,7 @@ export class TaskController {
           title,
           description,
           location,
+          priority,
           marketId: market.marketId,
           driverId,
           vehicleId,
@@ -197,6 +202,10 @@ export class TaskController {
 
       if (req.body.location !== undefined) {
         data.location = clean(req.body.location);
+      }
+
+      if (req.body.priority !== undefined) {
+        data.priority = parsePriority(req.body.priority);
       }
 
       if (req.body.driverId !== undefined) {

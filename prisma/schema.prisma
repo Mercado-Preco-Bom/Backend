@@ -31,9 +31,9 @@ model Market {
   active       Boolean  @default(true)
   createdAt    DateTime @default(now())
 
-  users      User[]
-  customers  Customer[]
-  deliveries Delivery[]
+  users       User[]
+  customers   Customer[]
+  deliveries  Delivery[]
   driverTasks DriverTask[]
 }
 
@@ -44,7 +44,7 @@ model Vehicle {
   active    Boolean  @default(true)
   createdAt DateTime @default(now())
 
-  deliveries Delivery[]
+  deliveries  Delivery[]
   driverTasks DriverTask[]
 
   @@index([active])
@@ -170,8 +170,8 @@ model Delivery {
   driverId String?
   driver   User?   @relation("DriverDeliveries", fields: [driverId], references: [id])
 
-  vehicleId    String?
-  vehicle      Vehicle?     @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+  vehicleId String?
+  vehicle   Vehicle? @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
 
   trackPoints DeliveryTrackPoint[]
   attempts    DeliveryAttempt[]
@@ -218,6 +218,7 @@ model DeliveryTrackPoint {
   recordedAt DateTime
 
   @@index([deliveryId, recordedAt])
+  @@index([recordedAt])
 }
 
 model DriverTask {
@@ -225,6 +226,7 @@ model DriverTask {
   title        String
   description  String?
   location     String?
+  priority     Boolean   @default(false)
   status       String    @default("PENDING")
   marketId     String?
   driverId     String?

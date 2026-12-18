@@ -7,6 +7,7 @@ import deliveryRoutes from './routes/deliveryRoutes';
 import adminRoutes from './routes/adminRoutes';
 import marketRoutes from './routes/marketRoutes';
 import { ensureDefaultMarket } from './utils/bootstrap';
+import { startTrackPointCleanupJob } from './utils/trackCleanup';
 import vehicleRoutes from './routes/vehicleRoutes';
 import taskRoutes from './routes/taskRoutes';
 
@@ -46,4 +47,5 @@ app.listen(PORT, '0.0.0.0', () => {
   ensureDefaultMarket().catch((error) => {
     console.error('Erro ao preparar o mercado padrão:', error);
   });
+  startTrackPointCleanupJob();
 });
